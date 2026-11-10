@@ -153,12 +153,27 @@ class ManifestStructureTests(unittest.TestCase):
             self.assertIn("UNVERIFIED", note)
         self.assertTrue(any("<Ctrl><Super>1..9" in item for item in self.manifest["unverified"]))
 
-    def test_application_new_window_keys_are_noble_only(self) -> None:
+    def test_application_new_window_keys_are_missing_only_on_jammy(self) -> None:
         for n in range(1, 10):
             entry = self.entries[f"application.open-new-window-application-{n}"]
             self.assertEqual(entry["releases"]["22.04"], {"available": False})
             self.assertTrue(entry["releases"]["24.04"]["available"])
+            self.assertTrue(entry["releases"]["26.04"]["available"])
             self.assertIn("22.04", entry["note"])
+            self.assertIn("26.04", entry["note"])
+
+    def test_gnome_50_workspace_keypad_aliases_are_documented(self) -> None:
+        # GNOME 50 adds <Super>KP_Prior/KP_Next aliases to the workspace
+        # defaults; the managed values leave them out on purpose.
+        for ident in ("workspace.switch-to-workspace-left", "workspace.switch-to-workspace-right",
+                      "workspace.move-to-workspace-left", "workspace.move-to-workspace-right"):
+            entry = self.entries[ident]
+            self.assertTrue(entry["releases"]["24.04"]["equals_default"], ident)
+            record = entry["releases"]["26.04"]
+            self.assertFalse(record["equals_default"], ident)
+            self.assertIn("KP_", record["default"], ident)
+            self.assertNotIn("KP_", entry["value"], ident)
+            self.assertIn("26.04", entry["note"], ident)
 
     def test_equals_default_matches_recorded_default(self) -> None:
         for entry in self.manifest["settings"]:
@@ -509,14 +524,18 @@ class ValidatorProbeTests(unittest.TestCase):
             ),
             dict(
                 _entry("window.only-new", "['<Super>n']"),
-                note="missing on the older release",
+                note="missing on the oldest release",
                 releases={
-                    plat.SUPPORTED_RELEASES[0]: {"available": False},
-                    plat.SUPPORTED_RELEASES[-1]: {
-                        "available": True,
-                        "default": "['<Super>n']",
-                        "equals_default": True,
-                    },
+                    release: (
+                        {"available": False}
+                        if release == plat.SUPPORTED_RELEASES[0]
+                        else {
+                            "available": True,
+                            "default": "['<Super>n']",
+                            "equals_default": True,
+                        }
+                    )
+                    for release in plat.SUPPORTED_RELEASES
                 },
             ),
         )

@@ -31,9 +31,18 @@ case ${1:-} in
     ;;
 esac
 
+# GNU timeout signals the command's whole process group. The uutils timeout
+# that Ubuntu 26.04 installs as timeout(1) sends the --kill-after KILL to the
+# command alone, so a descendant that ignores TERM keeps the pipe open past
+# the limit; 26.04 keeps GNU's (gnu-coreutils) as gnutimeout, so prefer it.
+TIMEOUT_BIN=timeout
+if command -v gnutimeout >/dev/null 2>&1; then
+  TIMEOUT_BIN=gnutimeout
+fi
+
 run_bounded() {
   local limit=$1; shift
-  timeout --kill-after="${PBCOPY_KILL_GRACE}" "${limit}" "$@"
+  "${TIMEOUT_BIN}" --kill-after="${PBCOPY_KILL_GRACE}" "${limit}" "$@"
 }
 
 have() { command -v "$1" >/dev/null 2>&1; }

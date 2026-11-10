@@ -6,7 +6,8 @@
 # FAMILY        1.4 or 2.0
 # DIST_PACKAGES <root>/usr/lib/python3/dist-packages of python3-inputremapper
 #               extracted with "dpkg-deb -x" (1.4.0-1 from jammy, 2.0.1-1 from
-#               noble). Never point it at an installed copy.
+#               noble, 2.2.0-1 from resolute; the last two are family 2.0).
+#               Never point it at an installed copy.
 # PYTHON        interpreter with python3-evdev (plus pydantic for 2.0). For an
 #               extracted interpreter export PYTHONHOME/PYTHONPATH first.
 #
@@ -38,9 +39,11 @@ run() {
 
 mkdir -p "$out/fixtures" "$out/owned"
 run "$here/gen_proc.py" > "$out/proc-bus-input-devices.txt"
+run "$here/gen_proc.py" --extra > "$out/proc-bus-input-devices-extra.txt"
 run "$here/gen_fixtures.py" "$family" "$dist" "$out/fixtures" \
   > "$out/generate-report.json"
 run "$here/verify_adapters.py" "$family" "$dist" "$out/fixtures" \
   "$repo/desktop/input-remapper/adapters.py" \
-  "$out/proc-bus-input-devices.txt" "$out/owned" > "$out/verify-report.json"
+  "$out/proc-bus-input-devices.txt" "$out/owned" \
+  "$out/proc-bus-input-devices-extra.txt" > "$out/verify-report.json"
 echo "verified: $out/verify-report.json"

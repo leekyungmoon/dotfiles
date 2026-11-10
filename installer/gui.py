@@ -821,7 +821,7 @@ def _apply_remapper(ctx: _Ctx, state: dict, generation: str, retry_failed: bool)
         _set_component(state, COMPONENT_REMAPPER, PENDING, ["input-devices-unreadable"], True)
         return
     intent = ad.load_intent(INTENT_PATH)
-    groups = ad.group_devices(ad.parse_proc_input_devices(text))
+    groups = ad.group_devices(ad.parse_proc_input_devices(text), version)
     eligible, rejected = ad.eligible_keyboards(groups, intent)
     if not eligible:
         _set_component(state, COMPONENT_REMAPPER, PENDING, ["no-eligible-keyboard"], True,

@@ -15,7 +15,8 @@
   },
   "targets": {
     "22.04": "jammy",
-    "24.04": "noble"
+    "24.04": "noble",
+    "26.04": "resolute"
   },
   "architectures": [
     "amd64",
@@ -35,7 +36,7 @@
       "install",
       "--no-install-recommends"
     ],
-    "reason": "With Recommends enabled, python3-pip pulls build-essential, gcc/g++, make and python3-dev on both releases and both architectures, and google-chrome-stable's Ubuntu dependencies pull cpp. gnome-terminal Recommends (gvfs, yelp, nautilus-extension-gnome-terminal) are not needed for the configured behaviour. Without Recommends no forbidden package appears in any of the four cells."
+    "reason": "With Recommends enabled, python3-pip pulls build-essential, gcc/g++, make and python3-dev on every release and both architectures, google-chrome-stable's Ubuntu dependencies pull cpp, and on 26.04 python3-pynvim recommends the apt neovim. gnome-terminal Recommends (gvfs, yelp, nautilus-extension-gnome-terminal) are not needed for the configured behaviour. Without Recommends no forbidden package appears in any of the six cells."
   },
   "forbidden": {
     "patterns": [
@@ -69,7 +70,7 @@
         },
         {
           "name": "tmux",
-          "reason": "tmux/tmux.conf, bin/tmux-attach, bin/tmux-smart-paste. 22.04 ships 3.2a, see release_notes."
+          "reason": "tmux/tmux.conf, bin/tmux-attach, bin/tmux-smart-paste. 22.04 ships 3.2a, see release_notes; 24.04 ships 3.4 and 26.04 3.6a."
         },
         {
           "name": "git",
@@ -157,11 +158,11 @@
         },
         {
           "name": "gnome-terminal",
-          "reason": "Default terminal whose tab/window shortcuts are managed."
+          "reason": "Terminal whose tab/window shortcuts are managed. It is the stock default terminal on 22.04 and 24.04; 26.04 still ships it but defaults to Ptyxis, see release_notes."
         },
         {
           "name": "input-remapper",
-          "reason": "Ctrl+Super+Left/Right -> Ctrl+PageUp/PageDown intent. 22.04 ships 1.4.0, 24.04 ships 2.0.1; adapters are version specific. input-remapper-daemon ships a system service, udev rule, D-Bus policy and an XDG autostart entry."
+          "reason": "Ctrl+Super+Left/Right -> Ctrl+PageUp/PageDown intent. 22.04 ships 1.4.0, 24.04 ships 2.0.1, 26.04 ships 2.2.0; adapters are version specific. input-remapper-daemon ships a system service, udev rule, D-Bus policy and an XDG autostart entry."
         },
         {
           "name": "google-chrome-stable",
@@ -227,9 +228,9 @@
     }
   ],
   "not_from_apt": {
-    "fzf": "jammy 0.29, noble 0.44. The configuration needs >= 0.66 (fzf --raw in zsh/zsh.d/alias.zsh), --accept-nth (0.60+) in bin/tmux-attach and --tmux (0.53+). Use tools.json.",
-    "neovim": "jammy 0.6.1, noble 0.9.5. nvim/init.lua refuses to load plugins below 0.11 and warns below 0.12. Use tools.json.",
-    "nodejs": "jammy 12, noble 18. OMX requires node >= 20. Use tools.json; do not replace an unrelated system Node.",
+    "fzf": "jammy 0.29, noble 0.44, resolute 0.67. The configuration needs >= 0.66 (fzf --raw in zsh/zsh.d/alias.zsh), --accept-nth (0.60+) in bin/tmux-attach and --tmux (0.53+); only resolute's is new enough. Use tools.json, so every release runs the same pinned build.",
+    "neovim": "jammy 0.6.1, noble 0.9.5, resolute 0.11.6. nvim/init.lua refuses to load plugins below 0.11 and warns below 0.12. Use tools.json.",
+    "nodejs": "jammy 12, noble 18, resolute 22. OMX requires node >= 20. Use tools.json, so every release runs the same pinned build; do not replace an unrelated system Node.",
     "bat": "Optional preview in zsh/zsh.d/envs.zsh; the configuration checks for it and works without it. Not selected.",
     "eza": "Optional ls replacement; guarded by command -v. Not selected."
   },
@@ -237,11 +238,12 @@
     "perl, liberror-perl": "git",
     "libx11-6 and other X11 client libraries, x11-common": "xclip, GTK and Chrome. Client libraries only; no X server.",
     "GTK 3, VTE, dconf, gsettings-desktop-schemas, fontconfig, fonts-dejavu-core, icon themes": "gnome-terminal and input-remapper-gtk",
-    "dbus-user-session (22.04)": "gnome-terminal/dconf on jammy",
-    "python3-evdev, python3-pydbus, python3-pydantic (24.04), gtksourceview 4": "input-remapper",
+    "dbus-user-session (22.04, 26.04)": "gnome-terminal/dconf on jammy; on resolute gnome-terminal and dconf-service depend on default-dbus-session-bus, which it provides",
+    "python3-evdev, python3-pydbus, python3-pydantic (24.04, 26.04), gtksourceview 4": "input-remapper",
     "python3-setuptools, python3-wheel, python3-distutils (22.04)": "python3-pip Depends",
+    "python3-wheel, python3-setuptools-whl (26.04)": "python3-pip Depends",
     "fonts-liberation, NSS, ALSA, libgbm1, libvulkan1, wget, xdg-utils": "google-chrome-stable Depends",
-    "mesa-libgallium, libllvm20 (24.04 only)": "libgbm1 for google-chrome-stable. A GPU driver runtime library, not a compiler toolchain."
+    "mesa-libgallium, libllvm20 (24.04) or libllvm21 (26.04)": "libgbm1 for google-chrome-stable. A GPU driver runtime library, not a compiler toolchain."
   },
   "release_notes": {
     "22.04": {
@@ -265,19 +267,33 @@
       },
       "input-remapper": "2.0.1",
       "python3": "3.12; pip outside a venv is blocked by PEP 668, which matches the venv-only policy."
+    },
+    "26.04": {
+      "tmux": {
+        "version": "3.6a",
+        "degraded": [],
+        "note": "#{config_files} lists the default search path as written (expand_paths without realpath since 3.6), not the files that were loaded, so the tmux converge step treats any running server started without -f as using ~/.tmux.conf."
+      },
+      "input-remapper": "2.2.0 (2.x preset format; groups devices by Uniq as well).",
+      "python3": "3.14; pip outside a venv is blocked by PEP 668, which matches the venv-only policy.",
+      "default-terminal": "GNOME Shell 50. Ctrl+Alt+T (xdg-terminal-exec) opens Ptyxis, the stock default terminal, not GNOME Terminal. gnome-terminal is still installed and its managed tab/window shortcuts apply in GNOME Terminal windows only; which terminal opens is not managed.",
+      "sudo": "ubuntu-minimal installs both sudo and sudo-rs; /usr/bin/sudo is chosen by update-alternatives. The installer only runs 'sudo -n true', 'sudo -v' and 'sudo <command>', which both implement.",
+      "coreutils": "coreutils Pre-Depends on coreutils-from-uutils | coreutils-from-gnu, so the Rust uutils provide most core commands by default. Their timeout(1) sends the --kill-after KILL to the command only, not to its process group; bin/pbcopy, bin/pbpaste and bin/tmux-smart-paste therefore use GNU's gnutimeout (gnu-coreutils, which coreutils-from-uutils pre-depends on) when it exists."
     }
   },
   "evidence": {
-    "date": "2026-09-28",
-    "method": "Rootless apt simulation (private Dir, empty dpkg status) against Ubuntu main+universe with -updates and -security for jammy/noble x amd64/arm64, plus a private copy of each root with the Google Chrome repository added. No containers or VMs.",
+    "date": "2026-09-28 (jammy, noble); 2026-11-10 (resolute)",
+    "method": "Rootless apt simulation (private Dir, empty dpkg status) against Ubuntu main+universe with -updates and -security for each codename x amd64/arm64, plus a private copy of each root with the Google Chrome repository added. jammy/noble ran without containers or VMs; resolute ran the same private-root simulation with apt from an ubuntu:26.04 container.",
     "simulated_package_counts_without_recommends": {
       "jammy-amd64": 260,
       "jammy-arm64": 260,
       "noble-amd64": 284,
-      "noble-arm64": 282
+      "noble-arm64": 282,
+      "resolute-amd64": 301,
+      "resolute-arm64": 299
     },
     "forbidden_without_recommends": [],
-    "forbidden_with_recommends": "build-essential, gcc, g++, cpp, make, binutils, libc6-dev, python3-dev (all four cells)",
-    "not_proven": "Actual installation, package postinst behaviour, GUI behaviour and arm64 execution were not tested by simulation."
+    "forbidden_with_recommends": "jammy/noble (all four cells): build-essential, gcc, g++, cpp, make, binutils, libc6-dev, python3-dev; resolute (both cells): the same plus dpkg-dev and neovim (python3-pynvim Recommends)",
+    "not_proven": "Actual installation, package postinst behaviour, GUI behaviour and arm64 execution were not tested by simulation. resolute amd64 only: the one-liner ran end to end in an ubuntu:26.04 container (real apt with the Google Chrome repository, sudo-rs, pinned tools, chsh); a desktop session, systemd user units and arm64 execution remain unverified there."
   }
 }

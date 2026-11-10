@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "description": "Pinned tool artifacts for the personal-dotfiles bootstrap on Ubuntu 22.04/24.04 x amd64/arm64. Every download is checked against the recorded sha256 (or sha512 for npm) before anything is extracted, and a mismatch fails the install. Versions change only by editing this file.",
+  "description": "Pinned tool artifacts for the personal-dotfiles bootstrap on Ubuntu 22.04/24.04/26.04 x amd64/arm64. Every download is checked against the recorded sha256 (or sha512 for npm) before anything is extracted, and a mismatch fails the install. Versions change only by editing this file.",
   "keys": {
     "placeholders": "{home}, {data_home}, {cache_home}, {codex_home} come from installer/platform.Target and $CODEX_HOME (default {home}/.codex). {prefix_root} and {bin_dir} are the top-level values below. {version} is the entry's version, {target} the selected artifact's target, {prefix} the entry's resolved prefix, {download} the verified local download, {keyring} a private keyring built from the pinned signer key. Nothing here is a host path.",
     "prefix_root": "Installer-owned root. Each tool lives in its own versioned directory beneath it, so an upgrade is a new directory plus a link switch.",

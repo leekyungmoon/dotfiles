@@ -117,20 +117,20 @@ itself.
 
 ## GNOME
 
-Applied by the installer on both 22.04 and 24.04 unless noted.
+Applied by the installer on 22.04, 24.04 and 26.04 unless noted.
 `Super` is the Windows key.
 
 ### Terminal
 
 | Key | Action |
 | --- | ------ |
-| `Ctrl+Alt+T` | Open a terminal |
+| `Ctrl+Alt+T` | Open the default terminal (GNOME Terminal; Ptyxis on 26.04) |
 | `Ctrl+T` | New tab (GNOME Terminal) |
 | `Ctrl+Shift+T` | New window (GNOME Terminal) |
 | `Ctrl+W` | Close tab (GNOME Terminal) |
 | `Ctrl+Page_Up` / `Ctrl+Page_Down` | Previous / next tab |
 | `Ctrl+Shift+V` | Paste (GNOME Terminal) |
-| `Ctrl+Super+Left` / `Ctrl+Super+Right` | Previous / next tab (input-remapper, see below; 24.04 only) |
+| `Ctrl+Super+Left` / `Ctrl+Super+Right` | Previous / next tab (input-remapper, see below; not on 22.04) |
 
 ### Windows
 
@@ -169,13 +169,13 @@ Dynamic workspaces, on the primary monitor only.
 | --- | ------ |
 | `Super+Shift+Left/Right/Up/Down` | Move window to the monitor in that direction |
 | `Super+1` … `Super+9` | Switch to dock application 1–9 |
-| `Super+Ctrl+1` … `Super+Ctrl+9` | Open a new window of dock app 1–9 (24.04 only) |
+| `Super+Ctrl+1` … `Super+Ctrl+9` | Open a new window of dock app 1–9 (not on 22.04) |
 | Click a running app's dock icon | Cycle through its windows |
 
 
 ## input-remapper tab chord
 
-**Ubuntu 24.04 only.** input-remapper 1.4 on Ubuntu 22.04 cannot express
+**Ubuntu 24.04 and 26.04 only.** input-remapper 1.4 on Ubuntu 22.04 cannot express
 this chord, so on 22.04 the installer reports it as not available and does
 not install the preset; use `Ctrl+Page_Up` / `Ctrl+Page_Down` there.
 

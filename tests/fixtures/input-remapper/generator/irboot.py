@@ -36,7 +36,24 @@ def boot(extract_root):
     import inputremapper.user as user
 
     assert inputremapper.__file__.startswith(extract_root), inputremapper.__file__
-    user.HOME = home
+    if hasattr(user, "UserUtils"):  # 2.2.0: PathUtils reads UserUtils.home on each call
+        user.UserUtils.home = home
+    else:
+        user.HOME = home
     if hasattr(user, "CONFIG_PATH"):
         user.CONFIG_PATH = os.path.join(home, ".config/input-remapper")
     return inputremapper
+
+
+def config_path(paths_module):
+    """The patched config root: a module constant before 2.2.0, a call since."""
+    utils = getattr(paths_module, "PathUtils", None)
+    return utils.config_path() if utils is not None else paths_module.CONFIG_PATH
+
+
+def package_version():
+    try:
+        from inputremapper.logger import VERSION  # 1.4.0, 2.0.1
+    except ImportError:
+        from inputremapper.logging.logger import VERSION  # 2.2.0
+    return VERSION

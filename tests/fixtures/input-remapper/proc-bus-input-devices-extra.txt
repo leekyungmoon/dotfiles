@@ -1,0 +1,49 @@
+I: Bus=0005 Vendor=0a0a Product=0c0c Version=0111
+N: Name="fixture-bt-keyboard"
+P: Phys=00:00:00:00:00:01
+S: Sysfs=/devices/virtual/misc/uhid/0005:0A0A:0C0C.0001/input/input40
+U: Uniq=00:00:00:00:00:0a
+H: Handlers=sysrq kbd leds event40
+B: PROP=0
+B: EV=120013
+B: KEY=80000000000000 ffffffffffffffff fffffffffffffffe
+
+I: Bus=0005 Vendor=0a0a Product=0c0c Version=0111
+N: Name="fixture-bt-keyboard"
+P: Phys=00:00:00:00:00:01
+S: Sysfs=/devices/virtual/misc/uhid/0005:0A0A:0C0C.0002/input/input41
+U: Uniq=00:00:00:00:00:0b
+H: Handlers=sysrq kbd leds event41
+B: PROP=0
+B: EV=120013
+B: KEY=80000000000000 ffffffffffffffff fffffffffffffffe
+
+I: Bus=0003 Vendor=0e0e Product=0f0f Version=0111
+N: Name="fixture-combo Keyboard"
+P: Phys=usb-0000:00:14.0-5/input0
+S: Sysfs=/devices/pci0000:00/0000:00:14.0/usb1/1-5/1-5:1.0/0003:0E0E:0F0F.0006/input/input50
+U: Uniq=
+H: Handlers=sysrq kbd leds event50
+B: PROP=0
+B: EV=120013
+B: KEY=80000000000000 ffffffffffffffff fffffffffffffffe
+
+I: Bus=0003 Vendor=0e0e Product=0f0f Version=0111
+N: Name="fixture-combo"
+P: Phys=usb-0000:00:14.0-5/input1
+S: Sysfs=/devices/pci0000:00/0000:00:14.0/usb1/1-5/1-5:1.1/0003:0E0E:0F0F.0007/input/input51
+U: Uniq=
+H: Handlers=event51
+B: PROP=0
+B: EV=5
+B: REL=100
+
+I: Bus=0018 Vendor=0101 Product=0202 Version=0111
+N: Name="fixture-accelerometer"
+P: Phys=i2c-fixture/input0
+S: Sysfs=/devices/platform/fixture-accel/input/input52
+U: Uniq=
+H: Handlers=event52
+B: PROP=0
+B: EV=9
+B: ABS=7

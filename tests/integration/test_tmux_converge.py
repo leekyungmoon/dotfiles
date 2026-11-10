@@ -59,6 +59,12 @@ RELOAD_MODULE = REPO_ROOT / "zsh" / "zsh.d" / "dotfiles-reload.zsh"
 STARTUP_CALL = "(( ! ${+functions[_pd_reload_startup]} )) || _pd_reload_startup\n"
 BASH = shutil.which("bash", path="/usr/bin:/bin")
 
+
+def tmux_version_tuple(version: str) -> tuple[int, ...]:
+    """'3.6' -> (3, 6); '3.2a' -> (3, 2); 'next-3.7' -> (3, 7)."""
+    match = re.search(r"(\d+)\.(\d+)", version)
+    return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+
 FAKE_SYSTEMCTL = """#!/bin/sh
 printf '%s\\n' "$*" >> "$HOME/systemctl.log"
 exit 0
@@ -427,8 +433,15 @@ class ConvergeRunningTmuxTests(unittest.TestCase):
         (self.home / ".zshrc").write_text(OLD_ZSHRC)
         self.start("new-session", "-d", "-s", "work", "-x", "120", "-y", "30",
                    "-c", self.work / "alpha")
-        self.assertIn(str(self.upstream), self.tmux("display-message", "-p",
-                                                     "#{config_files}"))
+        config_files = self.tmux("display-message", "-p", "#{config_files}").split(",")
+        version = self.tmux("display-message", "-p", "#{version}")
+        if tmux_version_tuple(version) >= (3, 6):
+            # tmux 3.6 keeps the default search path as spelled
+            # (expand_paths(TMUX_CONF, ..., no_realpath)), not the realpath of
+            # the files it loaded; either way phases sees this home's config.
+            self.assertIn(str(self.home / ".tmux.conf"), config_files)
+        else:
+            self.assertIn(str(self.upstream), config_files)
         script = self.work / "deploy.sh"
         script.write_text(SCRIPT_TEXT)
         no_shebang = self.work / "noshebang.sh"

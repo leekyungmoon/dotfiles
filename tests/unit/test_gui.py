@@ -31,6 +31,8 @@ PROC_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "input-remapper" / "proc-bus-i
 MANIFEST = gui.load_manifest()
 NOBLE = Platform("ubuntu", "24.04", "amd64")
 JAMMY = Platform("ubuntu", "22.04", "amd64")
+RESOLUTE = Platform("ubuntu", "26.04", "amd64")
+REMAPPER_VERSIONS = {"22.04": "1.4.0-1", "24.04": "2.0.1-1", "26.04": "2.2.0-1"}
 
 
 def fixed_path(schema: str) -> str:
@@ -64,7 +66,7 @@ class FakeDesktop:
         self.reject: set[tuple[str, str]] = set()
         self.not_persisting: set[str] = set()
         self.binaries = {"gdbus", "gsettings", "dconf", "input-remapper-control", "dpkg-query"}
-        self.remapper_version = "2.0.1-1" if release == "24.04" else "1.4.0-1"
+        self.remapper_version = REMAPPER_VERSIONS[release]
         self.control_rc = 0
         self.calls: list[list[str]] = []
         self.timeouts: list[tuple[float, float]] = []  # (now, timeout)
@@ -351,6 +353,16 @@ class ApplyTests(GuiTestCase):
         self.assertEqual(keys["application.open-new-window-application-1"]["status"],
                          "not-applicable")
         self.assertEqual(len(self.desk.sets()), len(available("22.04")))
+
+    def test_every_entry_is_available_on_resolute(self):
+        self.platform = RESOLUTE
+        result = self.apply()
+        self.assertEqual(result["status"], "PASS", result["reasons"])
+        keys = self.state()["keys"]
+        self.assertEqual({k["status"] for k in keys.values()}, {"applied"})
+        self.assertEqual(len(available("26.04")), len(MANIFEST["settings"]))
+        self.assertEqual(len(self.desk.sets()), len(available("26.04")))
+        self.assertEqual(self.state()["generation"], gui.generation_id("26.04"))
 
     def test_corrupted_state_fails_without_retry(self):
         state = self.target.state_root / "gui" / "state.json"
@@ -643,6 +655,31 @@ class RemapperTests(GuiTestCase):
         self.desk.calls.clear()
         self.assertEqual(self.apply(components=("input-remapper",))["status"], "PASS")
         self.assertEqual(self.desk.calls, [])
+
+    def test_resolute_input_remapper_2_2_writes_the_same_presets(self):
+        # 2.2.0 keeps the 2.0 format; on this fixture (no Uniq, no axis-only
+        # devices) its grouping finds the same groups as 2.0.1.
+        self.platform = RESOLUTE
+        self.desk.remapper_version = REMAPPER_VERSIONS["26.04"]
+        result = self.apply(components=("input-remapper",))
+        self.assertEqual(result["status"], "PASS", result["reasons"])
+        config = json.loads((self.config_root() / "config.json").read_text())
+        self.assertEqual(config["autoload"], {
+            "fixture-laptop-keyboard": "personal-dotfiles-tabs",
+            "fixture-keyboard": "personal-dotfiles-tabs",
+            "fixture-keyboard 2": "personal-dotfiles-tabs-2",
+        })
+        self.assertIn(["input-remapper-control", "--command", "autoload"], self.desk.calls)
+
+    def test_unverified_input_remapper_version_is_reported_and_not_retried(self):
+        self.platform = RESOLUTE
+        self.desk.remapper_version = "2.3.0-1"
+        result = self.apply(components=("input-remapper",))
+        self.assertEqual(result["status"], "PENDING_GUI")
+        self.assertEqual(result["reasons"],
+                         ["input-remapper: input-remapper-unverified-version:2.3.0"])
+        self.assertFalse(self.config_root().exists())
+        self.assertFalse(any(c[0] == "input-remapper-control" for c in self.desk.calls))
 
     def test_existing_file_is_backed_up_with_content_and_mode(self):
         self.config_root().mkdir(parents=True)

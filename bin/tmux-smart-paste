@@ -15,14 +15,23 @@ fallback_metadata_timeout=0.35s
 payload_timeout=2s
 buffer_load_timeout=3s
 
+# GNU timeout signals the command's whole process group. The uutils timeout
+# that Ubuntu 26.04 installs as timeout(1) sends the --kill-after KILL to the
+# command alone, so a descendant that ignores TERM keeps the pipe open past
+# the limit; 26.04 keeps GNU's (gnu-coreutils) as gnutimeout, so prefer it.
+timeout_bin=timeout
+if command -v gnutimeout >/dev/null 2>&1; then
+  timeout_bin=gnutimeout
+fi
+
 send_ctrl_v() {
-  timeout --kill-after="${kill_grace}" "${tmux_query_timeout}" \
+  "${timeout_bin}" --kill-after="${kill_grace}" "${tmux_query_timeout}" \
     tmux send-keys -t "${target_pane}" C-v >/dev/null 2>&1
 }
 
 pane_separator='|||TSP|||'
 pane_format="#{pane_tty}${pane_separator}#{pane_current_command}"
-if ! pane_metadata=$(timeout --kill-after="${kill_grace}" \
+if ! pane_metadata=$("${timeout_bin}" --kill-after="${kill_grace}" \
   "${tmux_query_timeout}" tmux display-message -p -t "${target_pane}" \
   "${pane_format}" 2>/dev/null); then
   exit 1
@@ -40,7 +49,7 @@ pane_tty=${pane_tty#/dev/}
 # Restored AI panes can keep a zsh supervisor as pane_current_command.  Prefer
 # the exact foreground process group on the pane tty, while retaining tmux's
 # current-command value as a compatibility signal for directly launched TUIs.
-if ! pane_processes=$(timeout --kill-after="${kill_grace}" \
+if ! pane_processes=$("${timeout_bin}" --kill-after="${kill_grace}" \
   "${process_query_timeout}" ps -t "${pane_tty}" \
   -o comm=,pgid=,tpgid= 2>/dev/null); then
   exit 1
@@ -79,7 +88,7 @@ fi
 # that are still present in tmux's global environment.  Read that environment
 # once, then import only this fixed allowlist without eval.
 global_environment=""
-if global_environment=$(timeout --kill-after="${kill_grace}" \
+if global_environment=$("${timeout_bin}" --kill-after="${kill_grace}" \
   "${tmux_query_timeout}" tmux show-environment -g 2>/dev/null); then
   while IFS= read -r environment_entry; do
     [[ ${environment_entry} == *=* ]] || continue
@@ -138,13 +147,13 @@ for candidate_backend in "${clipboard_backends[@]}"; do
     candidate_timeout=${primary_metadata_timeout}
   fi
   if [[ ${candidate_backend} == wayland ]]; then
-    if ! candidate_types=$(timeout --kill-after="${kill_grace}" \
+    if ! candidate_types=$("${timeout_bin}" --kill-after="${kill_grace}" \
       "${candidate_timeout}" wl-paste --list-types 2>/dev/null); then
       candidate_index=$((candidate_index + 1))
       continue
     fi
   else
-    if ! candidate_types=$(timeout --kill-after="${kill_grace}" \
+    if ! candidate_types=$("${timeout_bin}" --kill-after="${kill_grace}" \
       "${candidate_timeout}" xclip -selection clipboard -out \
       -target TARGETS 2>/dev/null); then
       candidate_index=$((candidate_index + 1))
@@ -178,24 +187,24 @@ fi
 
 buffer_name="smart-paste-${target_pane#%}-$$"
 cleanup_buffer() {
-  timeout --kill-after="${kill_grace}" "${tmux_query_timeout}" \
+  "${timeout_bin}" --kill-after="${kill_grace}" "${tmux_query_timeout}" \
     tmux delete-buffer -b "${buffer_name}" >/dev/null 2>&1 || true
 }
 trap cleanup_buffer EXIT
 
 if [[ ${clipboard_backend} == wayland ]]; then
-  clipboard_reader=(timeout --kill-after="${kill_grace}" \
+  clipboard_reader=("${timeout_bin}" --kill-after="${kill_grace}" \
     "${payload_timeout}" wl-paste --no-newline)
 else
-  clipboard_reader=(timeout --kill-after="${kill_grace}" \
+  clipboard_reader=("${timeout_bin}" --kill-after="${kill_grace}" \
     "${payload_timeout}" xclip -selection clipboard -out)
 fi
 
 if ! ("${clipboard_reader[@]}" |
-  timeout --kill-after="${kill_grace}" "${buffer_load_timeout}" \
+  "${timeout_bin}" --kill-after="${kill_grace}" "${buffer_load_timeout}" \
     tmux load-buffer -b "${buffer_name}" -) 2>/dev/null; then
   exit 1
 fi
 
-timeout --kill-after="${kill_grace}" "${tmux_query_timeout}" \
+"${timeout_bin}" --kill-after="${kill_grace}" "${tmux_query_timeout}" \
   tmux paste-buffer -t "${target_pane}" -b "${buffer_name}" -p

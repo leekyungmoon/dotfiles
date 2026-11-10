@@ -10,7 +10,7 @@ import shutil
 import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
-from irboot import boot  # noqa: E402
+from irboot import boot, config_path, package_version  # noqa: E402
 
 fam, root, out = sys.argv[1], sys.argv[2], sys.argv[3]
 boot(root)
@@ -36,7 +36,6 @@ if fam == "1.4":
     from inputremapper.key import Key
     from inputremapper.mapping import Mapping
     from inputremapper.groups import _Group, _Groups
-    from inputremapper.logger import VERSION
 
     CONF_DIR = "input-remapper"
     SYM = {"esc": "Escape", "home": "Home", "end": "End", "a": "a", "b": "b",
@@ -74,7 +73,6 @@ else:
     from inputremapper.configs.mapping import Mapping
     from inputremapper.configs.preset import Preset
     from inputremapper.groups import _Group, _Groups
-    from inputremapper.logger import VERSION
 
     CONF_DIR = "input-remapper-2"
     SYM = {"esc": "KEY_ESC", "home": "KEY_HOME", "end": "KEY_END", "a": "KEY_A",
@@ -118,9 +116,11 @@ else:
         c.load_config(path)
         return {"autoload": dict(c.iterate_autoload_presets()), "version": c._config.get("version")}
 
-assert paths.CONFIG_PATH.startswith(HOME), paths.CONFIG_PATH
+VERSION = package_version()
+CONFIG_PATH = config_path(paths)
+assert CONFIG_PATH.startswith(HOME), CONFIG_PATH
 report["package_version"] = VERSION
-report["config_path_rel"] = os.path.relpath(paths.CONFIG_PATH, HOME)
+report["config_path_rel"] = os.path.relpath(CONFIG_PATH, HOME)
 
 unrelated = [
     (k(CAPS), SYM["esc"]),
@@ -162,8 +162,8 @@ cases = {
 v1_extra = {"macros.keystroke_sleep_ms": 25} if fam == "1.4" else None
 
 for case, spec in cases.items():
-    if os.path.exists(paths.CONFIG_PATH):
-        shutil.rmtree(paths.CONFIG_PATH)
+    if os.path.exists(CONFIG_PATH):
+        shutil.rmtree(CONFIG_PATH)
     for (group_name, preset), entries in spec["presets"].items():
         group = _Group(paths=["/dev/input/event90"], names=[group_name],
                        types=["keyboard"], key=group_name)
@@ -174,7 +174,7 @@ for case, spec in cases.items():
         cfg.set_autoload_preset(group_key, preset)
 
     # load everything back through the package's own loaders
-    loaded = {"config": load_config(os.path.join(paths.CONFIG_PATH, "config.json")), "presets": {}}
+    loaded = {"config": load_config(os.path.join(CONFIG_PATH, "config.json")), "presets": {}}
     for (group_name, preset) in spec["presets"]:
         group = _Group(paths=["/dev/input/event90"], names=[group_name],
                        types=["keyboard"], key=group_name)
@@ -183,8 +183,8 @@ for case, spec in cases.items():
 
     dest = os.path.join(out, case, CONF_DIR)
     os.makedirs(dest, exist_ok=True)
-    shutil.copy2(os.path.join(paths.CONFIG_PATH, "config.json"), dest)
-    shutil.copytree(os.path.join(paths.CONFIG_PATH, "presets"), os.path.join(dest, "presets"),
+    shutil.copy2(os.path.join(CONFIG_PATH, "config.json"), dest)
+    shutil.copytree(os.path.join(CONFIG_PATH, "presets"), os.path.join(dest, "presets"),
                     dirs_exist_ok=True)
 
 # group dumps in the package's own serialization

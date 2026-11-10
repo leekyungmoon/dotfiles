@@ -3,6 +3,9 @@
 The fixtures under tests/fixtures/input-remapper were written by the packages'
 own classes (python3-inputremapper 1.4.0-1 and 2.0.1-1), and every
 ``expected-owned.json`` was loaded back through that package's own loader.
+2.2.0 (Ubuntu 26.04) writes the same 2.0 files; its fixtures were regenerated
+and loader-verified with the same generator (see generator/regenerate.sh), and
+only its device grouping differs (DiscoveryTests).
 These tests never start input-remapper-control or touch input devices.
 """
 
@@ -144,6 +147,8 @@ class VersionDetectionTests(unittest.TestCase):
 
     def test_detects_installed_family(self):
         self.assertEqual(ad.detect_family(self.STATUS), ("2.0", "2.0.1"))
+        resolute = self.STATUS.replace("Version: 2.0.1-1", "Version: 2.2.0-1")
+        self.assertEqual(ad.detect_family(resolute), ("2.0", "2.2.0"))
 
     def test_ignores_removed_packages(self):
         found = ad.parse_dpkg_status(self.STATUS, ["input-remapper-gtk"])
@@ -152,10 +157,11 @@ class VersionDetectionTests(unittest.TestCase):
     def test_version_to_family(self):
         self.assertEqual(ad.family_for_version("1.4.0-1"), "1.4")
         self.assertEqual(ad.family_for_version("2.0.1-1"), "2.0")
+        self.assertEqual(ad.family_for_version("2.2.0-1"), "2.0")
         self.assertEqual(ad.upstream_version("1:2.0.1-1ubuntu2"), "2.0.1")
 
     def test_unverified_versions_are_refused(self):
-        for version in ("2.1.0-1", "1.5.0-1", "2.0.0-1"):
+        for version in ("2.1.0-1", "1.5.0-1", "2.0.0-1", "2.2.1-1", "2.3.0-1"):
             with self.subTest(version=version), self.assertRaises(ad.AdapterError):
                 ad.family_for_version(version)
 
@@ -541,7 +547,7 @@ class DiskRoundTripTests(unittest.TestCase):
 class DiscoveryTests(unittest.TestCase):
     def setUp(self):
         text = (FIXTURES / "proc-bus-input-devices.txt").read_text(encoding="utf-8")
-        self.groups = ad.group_devices(ad.parse_proc_input_devices(text))
+        self.groups = ad.group_devices(ad.parse_proc_input_devices(text), "2.0.1-1")
 
     def test_grouping_mirrors_input_remapper(self):
         by_key = {g.key: g for g in self.groups}
@@ -603,12 +609,80 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_uhid_keyboard_is_physical_uinput_is_virtual(self):
         text = UHID_AND_UINPUT
-        groups = {g.key: g for g in ad.group_devices(ad.parse_proc_input_devices(text))}
+        groups = {g.key: g for g in ad.group_devices(ad.parse_proc_input_devices(text), "2.0.1-1")}
         self.assertTrue(groups["fixture-ble-keyboard"].physical)
         self.assertFalse(groups["fixture-uinput-keyboard"].physical)
         eligible, rejected = ad.eligible_keyboards(groups.values(), INTENT)
         self.assertEqual([g.key for g in eligible], ["fixture-ble-keyboard"])
         self.assertEqual(dict(rejected)["fixture-uinput-keyboard"], "virtual (non-physical) device")
+
+    def test_shared_fixture_groups_alike_on_every_version(self):
+        # No Uniq values and no key-less devices: every rule set agrees.
+        text = (FIXTURES / "proc-bus-input-devices.txt").read_text(encoding="utf-8")
+        devices = ad.parse_proc_input_devices(text)
+        for version in ("1.4.0-1", "2.0.1-1", "2.2.0-1"):
+            with self.subTest(version=version):
+                self.assertEqual(ad.group_devices(devices, version), self.groups)
+
+    def test_grouping_refuses_unverified_versions(self):
+        for version in ("2.1.0-1", "2.3.0-1"):
+            with self.subTest(version=version), self.assertRaises(ad.AdapterError):
+                ad.group_devices([], version)
+
+    def test_uniq_is_parsed(self):
+        devices = ad.parse_proc_input_devices(BLUETOOTH_TWINS)
+        self.assertEqual([d.uniq for d in devices], ["00:00:00:00:00:0a", "00:00:00:00:00:0b"])
+        devices = ad.parse_proc_input_devices(UHID_AND_UINPUT)
+        self.assertEqual([d.uniq for d in devices], ["", ""])
+
+    def test_v2_2_splits_identical_devices_by_uniq(self):
+        devices = ad.parse_proc_input_devices(BLUETOOTH_TWINS)
+        old = ad.group_devices(devices, "2.0.1-1")
+        self.assertEqual([(g.key, g.names) for g in old],
+                         [("fixture-bt-keyboard", ("fixture-bt-keyboard", "fixture-bt-keyboard"))])
+        new = {g.key: g for g in ad.group_devices(devices, "2.2.0-1")}
+        self.assertEqual(set(new), {"fixture-bt-keyboard", "fixture-bt-keyboard 2"})
+        self.assertTrue(all(g.key_ambiguous for g in new.values()))
+        self.assertEqual({g.name for g in new.values()}, {"fixture-bt-keyboard"})
+        eligible, _ = ad.eligible_keyboards(new.values(), INTENT)
+        self.assertEqual(len(eligible), 2)
+
+    def test_v2_2_keeps_axis_only_devices_in_the_group(self):
+        # A key-less wheel next to a keyboard joins its group on 2.2.0 and,
+        # having the shorter name, renames it (the preset directory moves).
+        devices = ad.parse_proc_input_devices(KEYBOARD_WITH_WHEEL)
+        old = ad.group_devices(devices, "2.0.1-1")
+        self.assertEqual([(g.key, g.names) for g in old],
+                         [("fixture-combo Keyboard", ("fixture-combo Keyboard",))])
+        new = ad.group_devices(devices, "2.2.0-1")
+        self.assertEqual([(g.key, g.name, g.names, g.types) for g in new],
+                         [("fixture-combo", "fixture-combo",
+                           ("fixture-combo Keyboard", "fixture-combo"), ("keyboard",))])
+        eligible, _ = ad.eligible_keyboards(new, INTENT)
+        self.assertEqual([g.key for g in eligible], ["fixture-combo"])
+
+    def test_extra_fixture_matches_each_package_find_groups(self):
+        # (key, sorted names, types) as each package's own _FindGroups printed
+        # them for gen_proc.py --extra (verify_adapters.py, 2026-11-10).
+        package_view = {
+            "2.0.1-1": [
+                ("fixture-bt-keyboard", ("fixture-bt-keyboard", "fixture-bt-keyboard"), ("keyboard",)),
+                ("fixture-combo Keyboard", ("fixture-combo Keyboard",), ("keyboard",)),
+            ],
+            "2.2.0-1": [
+                ("fixture-accelerometer", ("fixture-accelerometer",), ()),
+                ("fixture-bt-keyboard", ("fixture-bt-keyboard",), ("keyboard",)),
+                ("fixture-bt-keyboard 2", ("fixture-bt-keyboard",), ("keyboard",)),
+                ("fixture-combo", ("fixture-combo", "fixture-combo Keyboard"), ("keyboard",)),
+            ],
+        }
+        text = (FIXTURES / "proc-bus-input-devices-extra.txt").read_text(encoding="utf-8")
+        devices = ad.parse_proc_input_devices(text)
+        for version, expected in package_view.items():
+            with self.subTest(version=version):
+                ours = sorted((g.key, tuple(sorted(g.names)), g.types)
+                              for g in ad.group_devices(devices, version))
+                self.assertEqual(ours, expected)
 
     def test_bitmap_words_are_64_bit(self):
         self.assertEqual(ad._bitmap("1 0", 64), frozenset({64}))
@@ -632,6 +706,41 @@ UHID_AND_UINPUT = (
     "P: Phys=py-evdev-uinput\n"
     "S: Sysfs=/devices/virtual/input/input31\n"
     "H: Handlers=sysrq kbd event31\n" + _KEYBOARD_BITS
+)
+
+
+# Two identical Bluetooth keyboards: same bus/vendor/product/phys (the
+# adapter address), told apart only by Uniq.
+BLUETOOTH_TWINS = (
+    "I: Bus=0005 Vendor=0a0a Product=0c0c Version=0111\n"
+    "N: Name=\"fixture-bt-keyboard\"\n"
+    "P: Phys=00:00:00:00:00:01\n"
+    "S: Sysfs=/devices/virtual/misc/uhid/0005:0A0A:0C0C.0001/input/input40\n"
+    "U: Uniq=00:00:00:00:00:0a\n"
+    "H: Handlers=sysrq kbd leds event40\n" + _KEYBOARD_BITS + "\n"
+    "I: Bus=0005 Vendor=0a0a Product=0c0c Version=0111\n"
+    "N: Name=\"fixture-bt-keyboard\"\n"
+    "P: Phys=00:00:00:00:00:01\n"
+    "S: Sysfs=/devices/virtual/misc/uhid/0005:0A0A:0C0C.0002/input/input41\n"
+    "U: Uniq=00:00:00:00:00:0b\n"
+    "H: Handlers=sysrq kbd leds event41\n" + _KEYBOARD_BITS
+)
+
+# A USB keyboard whose second interface only reports a wheel (EV_REL, no keys).
+KEYBOARD_WITH_WHEEL = (
+    "I: Bus=0003 Vendor=0e0e Product=0f0f Version=0111\n"
+    "N: Name=\"fixture-combo Keyboard\"\n"
+    "P: Phys=usb-0000:00:14.0-5/input0\n"
+    "S: Sysfs=/devices/pci0000:00/0000:00:14.0/usb1/1-5/1-5:1.0/input/input50\n"
+    "U: Uniq=\n"
+    "H: Handlers=sysrq kbd leds event50\n" + _KEYBOARD_BITS + "\n"
+    "I: Bus=0003 Vendor=0e0e Product=0f0f Version=0111\n"
+    "N: Name=\"fixture-combo\"\n"
+    "P: Phys=usb-0000:00:14.0-5/input1\n"
+    "S: Sysfs=/devices/pci0000:00/0000:00:14.0/usb1/1-5/1-5:1.1/input/input51\n"
+    "U: Uniq=\n"
+    "H: Handlers=event51\n"
+    "B: EV=5\nB: REL=100\n"
 )
 
 

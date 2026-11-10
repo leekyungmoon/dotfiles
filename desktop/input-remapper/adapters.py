@@ -1,11 +1,14 @@
 """input-remapper serialization, reconciliation and target-discovery adapters.
 
-Ubuntu 22.04 ships input-remapper 1.4.0 and Ubuntu 24.04 ships 2.0.1. The two
-releases store presets differently and handle a held modifier differently, so
-every format decision lives here, keyed by a *family* ("1.4" or "2.0").
+Ubuntu 22.04 ships input-remapper 1.4.0, Ubuntu 24.04 ships 2.0.1 and Ubuntu
+26.04 ships 2.2.0. 1.4 and 2.x store presets differently and handle a held
+modifier differently, so every format decision lives here, keyed by a
+*family* ("1.4" or "2.0"). 2.2.0 keeps the 2.0 config and preset format (same
+paths, mapping fields, defaults, serialization and migrations) and belongs to
+family "2.0"; only its device grouping differs, see :func:`group_devices`.
 
-Facts taken from the packages' own source (python3-inputremapper 1.4.0-1 and
-2.0.1-1) and checked against their own loaders:
+Facts taken from the packages' own source (python3-inputremapper 1.4.0-1,
+2.0.1-1 and 2.2.0-1) and checked against their own loaders:
 
 * The config root is ``<passwd home>/.config/input-remapper`` (1.4) or
   ``<passwd home>/.config/input-remapper-2`` (2.0). input-remapper ignores
@@ -48,7 +51,12 @@ FAMILIES = (FAMILY_V1, FAMILY_V2)
 
 # Exact upstream versions whose formats were inspected. Anything else is
 # refused rather than assumed to be compatible.
-SUPPORTED_VERSIONS = {"1.4.0": FAMILY_V1, "2.0.1": FAMILY_V2}
+SUPPORTED_VERSIONS = {"1.4.0": FAMILY_V1, "2.0.1": FAMILY_V2, "2.2.0": FAMILY_V2}
+
+# Upstream versions whose _FindGroups puts device.uniq into the group key and
+# keeps devices that have axes (EV_ABS/EV_REL) but no keys. Older ones key on
+# bus/vendor/product/phys only and drop key-less devices other than gamepads.
+UNIQ_GROUPING_VERSIONS = frozenset({"2.2.0"})
 
 CONFIG_DIRNAMES = {FAMILY_V1: "input-remapper", FAMILY_V2: "input-remapper-2"}
 
@@ -766,6 +774,7 @@ class InputDevice:
     key: frozenset
     rel: frozenset
     abs: frozenset
+    uniq: str = ""  # "U: Uniq=", e.g. a Bluetooth address; usually empty
 
     @property
     def is_virtual(self) -> bool:
@@ -800,7 +809,7 @@ def parse_proc_input_devices(text: str, word_bits: int = 64) -> list[InputDevice
                 for field in rest.split():
                     k, _, v = field.partition("=")
                     info[k] = v
-            elif kind in ("N", "P", "S", "H"):
+            elif kind in ("N", "P", "S", "U", "H"):
                 k, _, v = rest.partition("=")
                 info[k] = v.strip().strip('"') if kind == "N" else v.strip()
             elif kind == "B":
@@ -823,6 +832,7 @@ def parse_proc_input_devices(text: str, word_bits: int = 64) -> list[InputDevice
                 key=_bitmap(bitmaps.get("KEY", "0"), word_bits),
                 rel=_bitmap(bitmaps.get("REL", "0"), word_bits),
                 abs=_bitmap(bitmaps.get("ABS", "0"), word_bits),
+                uniq=info.get("Uniq", ""),
             )
         )
     return devices
@@ -856,9 +866,20 @@ class DeviceGroup:
     key_ambiguous: bool = False  # identical names: " 2" order is not stable
 
 
-def group_devices(devices: Iterable[InputDevice]) -> list[DeviceGroup]:
-    """Group devices the way input-remapper does (``_FindGroups.run``)."""
+def group_devices(devices: Iterable[InputDevice], package_version: str) -> list[DeviceGroup]:
+    """Group devices the way that input-remapper version does (``_FindGroups.run``).
 
+    The group key and name decide the preset directory and the autoload entry,
+    so the rules follow the installed version exactly (UNIQ_GROUPING_VERSIONS).
+    """
+
+    upstream = upstream_version(package_version)
+    if upstream not in SUPPORTED_VERSIONS:
+        raise AdapterError(
+            f"input-remapper {upstream!r} is not a verified version; "
+            f"verified: {', '.join(sorted(SUPPORTED_VERSIONS))}"
+        )
+    with_uniq = upstream in UNIQ_GROUPING_VERSIONS
     grouped: dict[str, list[tuple[InputDevice, str]]] = {}
     for device in devices:
         if device.event is None or device.name == "Power Button":
@@ -866,13 +887,17 @@ def group_devices(devices: Iterable[InputDevice]) -> list[DeviceGroup]:
         device_type = classify(device)
         if device_type == "camera":
             continue
-        if not device.key and device_type != "gamepad":
+        if with_uniq:
+            if not device.key and not device.abs and not device.rel:
+                continue
+        elif not device.key and device_type != "gamepad":
             continue
         if any(re.match(p, device.name, re.IGNORECASE) for p in _DENYLIST):
             continue
         unique = (
             f"{device.bustype}_{device.vendor}_{device.product}_"
-            f"{device.phys.split('/')[0] or '-'}"
+            + (f"{device.uniq}_" if with_uniq else "")
+            + f"{device.phys.split('/')[0] or '-'}"
         )
         grouped.setdefault(unique, []).append((device, device_type))
 

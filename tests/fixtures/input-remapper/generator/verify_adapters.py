@@ -2,7 +2,10 @@
 load the results back through the package's OWN loaders, and cross-check the
 adapter's device grouping against the package's own _FindGroups.
 
-Usage (through run.sh): verify_adapters.py FAMILY EXTRACT_ROOT FIXTURE_DIR ADAPTERS_PY PROC_TXT OUT_DIR
+Usage (through run.sh): verify_adapters.py FAMILY EXTRACT_ROOT FIXTURE_DIR ADAPTERS_PY PROC_TXT OUT_DIR [PROC_TXT ...]
+
+Every PROC_TXT is grouped by the adapter (with the package's own version) and
+by the package's _FindGroups, and the two results must agree.
 """
 import importlib.util
 import json
@@ -13,9 +16,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(__file__))
-from irboot import boot  # noqa: E402
+from irboot import boot, config_path, package_version  # noqa: E402
 
 fam, root, fixtures, adapters_py, proc_txt, out = sys.argv[1:7]
+proc_txts = [proc_txt] + sys.argv[7:]
 boot(root)
 HOME = Path(os.environ["HOME"])
 
@@ -55,7 +59,6 @@ if fam == "1.4":
     from inputremapper.mapping import Mapping
     from inputremapper.injection.macros.parse import parse, is_this_a_macro
     import inputremapper.groups as rgroups
-    from inputremapper.logger import VERSION
 
     def load_owned(path):
         m = Mapping()
@@ -66,7 +69,6 @@ else:
     from inputremapper.configs.global_config import GlobalConfig
     from inputremapper.configs.preset import Preset
     import inputremapper.groups as rgroups
-    from inputremapper.logger import VERSION
 
     def load_owned(path):
         p = Preset(str(path))
@@ -77,7 +79,8 @@ else:
             "release_combination_keys": m.release_combination_keys, "name": m.name,
         } for m in p], None
 
-assert paths.CONFIG_PATH.startswith(str(HOME))
+VERSION = package_version()
+assert config_path(paths).startswith(str(HOME))
 conf_dirname = A.CONFIG_DIRNAMES[fam]
 group = A.DeviceGroup(key="fixture-keyboard", name="fixture-keyboard", names=("fixture-keyboard",),
                       types=("keyboard",), paths=(), physical=True, keyboard_codes=None)
@@ -229,6 +232,7 @@ class FakeDevice:
     def __init__(self, path):
         d = FakeDevice.by_path[path]
         self.path, self.name, self.phys, self.info, self._d = path, d.name, d.phys, _Info(d), d
+        self.uniq = d.uniq
 
     def capabilities(self, absinfo=False):
         caps = {}
@@ -238,15 +242,29 @@ class FakeDevice:
         return caps
 
 
-for d in devices:
-    if d.event:
-        FakeDevice.by_path[f"/dev/input/{d.event}"] = d
 rgroups.evdev.list_devices = lambda: list(FakeDevice.by_path)
 rgroups.evdev.InputDevice = FakeDevice
-pipe = multiprocessing.Pipe()
-rgroups._FindGroups(pipe[1]).run()
-theirs = [json.loads(g) for g in json.loads(pipe[0].recv())]
-ours = A.group_devices(devices)
+
+
+def find_groups(proc_devices):
+    FakeDevice.by_path = {f"/dev/input/{d.event}": d for d in proc_devices if d.event}
+    pipe = multiprocessing.Pipe()
+    rgroups._FindGroups(pipe[1]).run()
+    return [json.loads(g) for g in json.loads(pipe[0].recv())]
+
+
+for extra in proc_txts[1:]:
+    extra_devices = A.parse_proc_input_devices(Path(extra).read_text())
+    theirs = find_groups(extra_devices)
+    their_view = sorted((g["key"], tuple(sorted(g["names"])), tuple(g["types"])) for g in theirs)
+    our_view = sorted((g.key, tuple(sorted(g.names)), g.types)
+                      for g in A.group_devices(extra_devices, VERSION))
+    check(f"grouping of {os.path.basename(extra)} matches package _FindGroups",
+          their_view == our_view, json.dumps({"theirs": their_view, "ours": our_view}))
+    report.setdefault("extra_grouping", {})[os.path.basename(extra)] = their_view
+
+theirs = find_groups(devices)
+ours = A.group_devices(devices, VERSION)
 their_view = sorted((g["key"], tuple(sorted(g["names"])), tuple(g["types"])) for g in theirs)
 our_view = sorted((g.key, tuple(sorted(g.names)), g.types) for g in ours)
 check("grouping matches package _FindGroups (keys, names, types)", their_view == our_view,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import pwd
+import re
 import sys
 import tempfile
 import unittest
@@ -58,7 +59,8 @@ class ArchitectureTests(unittest.TestCase):
 
 class SupportedPlatformTests(unittest.TestCase):
     def test_supported_matrix(self):
-        for release in ("22.04", "24.04"):
+        self.assertEqual(plat.SUPPORTED_RELEASES, ("22.04", "24.04", "26.04"))
+        for release in ("22.04", "24.04", "26.04"):
             for arch in ("amd64", "arm64"):
                 platform = plat.Platform("ubuntu", release, arch)
                 with self.subTest(release=release, arch=arch):
@@ -68,9 +70,12 @@ class SupportedPlatformTests(unittest.TestCase):
     def test_rejections(self):
         cases = [
             plat.Platform("ubuntu", "20.04", "amd64"),
-            plat.Platform("ubuntu", "26.04", "amd64"),
+            plat.Platform("ubuntu", "25.10", "amd64"),
+            plat.Platform("ubuntu", "26.10", "amd64"),
+            plat.Platform("ubuntu", "26.04.1", "amd64"),
             plat.Platform("debian", "12", "amd64"),
             plat.Platform("ubuntu", "24.04", "i386"),
+            plat.Platform("ubuntu", "26.04", "riscv64"),
         ]
         for platform in cases:
             with self.subTest(platform=platform):
@@ -90,6 +95,23 @@ class SupportedPlatformTests(unittest.TestCase):
     def test_detect_platform_missing_file(self):
         with self.assertRaises(plat.PlatformError):
             plat.detect_platform(Path("/nonexistent/os-release"))
+
+    def test_etc_install_accepts_the_same_releases(self):
+        # etc/install runs before any checkout exists, so it carries its own
+        # copy of the list; both gates must agree.
+        text = (REPO_ROOT / "etc" / "install").read_text(encoding="utf-8")
+        lists = re.findall(r"^\s*local supported_releases=\(([^)]*)\)$", text, re.MULTILINE)
+        self.assertEqual(len(lists), 1, lists)
+        self.assertEqual(tuple(lists[0].split()), plat.SUPPORTED_RELEASES)
+
+    def test_manifests_cover_every_supported_release(self):
+        import json
+
+        packages = json.loads((REPO_ROOT / "manifests" / "packages.json").read_text("utf-8"))
+        self.assertEqual(tuple(packages["targets"]), plat.SUPPORTED_RELEASES)
+        self.assertEqual(set(packages["release_notes"]), set(plat.SUPPORTED_RELEASES))
+        gnome = json.loads((REPO_ROOT / "desktop" / "gnome-settings.json").read_text("utf-8"))
+        self.assertEqual(set(gnome["releases"]), set(plat.SUPPORTED_RELEASES))
 
 
 class ResolveTargetTests(unittest.TestCase):

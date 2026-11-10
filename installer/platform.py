@@ -16,7 +16,9 @@ import re
 import subprocess
 from pathlib import Path
 
-SUPPORTED_RELEASES = ("22.04", "24.04")
+# Ubuntu LTS releases with a verified profile in manifests/packages.json and
+# desktop/gnome-settings.json. etc/install keeps the same list.
+SUPPORTED_RELEASES = ("22.04", "24.04", "26.04")
 SUPPORTED_ARCHITECTURES = ("amd64", "arm64")
 
 # dpkg architecture -> canonical name. Anything else is unsupported rather than

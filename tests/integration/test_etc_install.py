@@ -35,6 +35,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ETC_INSTALL = REPO_ROOT / "etc" / "install"
 REAL_PYTHON = sys.executable
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from installer.platform import SUPPORTED_RELEASES  # noqa: E402
 
 
 def _supported_host() -> bool:
@@ -44,7 +48,7 @@ def _supported_host() -> bool:
         return False
     fields = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     release = fields.get("VERSION_ID", "").strip('"')
-    return fields.get("ID", "").strip('"') == "ubuntu" and release in ("22.04", "24.04")
+    return fields.get("ID", "").strip('"') == "ubuntu" and release in SUPPORTED_RELEASES
 
 
 FAKE_PYTHON = r'''#!/bin/bash
@@ -96,7 +100,8 @@ exit 1
 DEFAULT_URL = "https://github.com/leekyungmoon/dotfiles.git"
 
 
-@unittest.skipUnless(_supported_host(), "etc/install only runs on Ubuntu 22.04/24.04")
+@unittest.skipUnless(_supported_host(),
+                     f"etc/install only runs on Ubuntu {', '.join(SUPPORTED_RELEASES)}")
 class EtcInstallTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -80,16 +80,20 @@ EOF
     _die "do not run this as root (or with sudo). Run it as your normal user; sudo is asked only for apt."
   fi
 
-  # Check the platform: Ubuntu 22.04/24.04 on amd64/arm64.
+  # Check the platform: an Ubuntu LTS release below on amd64/arm64. Keep the
+  # list equal to SUPPORTED_RELEASES in installer/platform.py (a unit test
+  # compares them); install.py checks it again.
+  local supported_releases=(22.04 24.04 26.04)
+  local supported_text="${supported_releases[*]}"
+  local supported_head="${supported_text% *}"
+  supported_text="${supported_head// /, } or ${supported_text##* }"
   [[ -r /etc/os-release ]] || _die "cannot read /etc/os-release"
   local os_id os_version arch
   os_id="$(. /etc/os-release && echo "${ID:-}")"
   os_version="$(. /etc/os-release && echo "${VERSION_ID:-}")"
-  [[ "$os_id" == ubuntu ]] || _die "unsupported distribution '$os_id'; Ubuntu 22.04 or 24.04 is required."
-  case "$os_version" in
-    22.04 | 24.04) ;;
-    *) _die "unsupported Ubuntu release '$os_version'; 22.04 or 24.04 is required." ;;
-  esac
+  [[ "$os_id" == ubuntu ]] || _die "unsupported distribution '$os_id'; Ubuntu ${supported_text} is required."
+  [[ " ${supported_releases[*]} " == *" ${os_version} "* ]] \
+    || _die "unsupported Ubuntu release '$os_version'; ${supported_text} is required."
   arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
   case "$arch" in
     amd64 | x86_64 | arm64 | aarch64) ;;

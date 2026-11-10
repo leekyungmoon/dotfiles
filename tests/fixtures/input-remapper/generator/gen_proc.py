@@ -2,6 +2,9 @@
 
 Only generic placeholder names/ids; bitmaps are printed the way the kernel's
 input_print_bitmap does (64-bit words, most significant first, unpadded).
+
+With --extra it prints the devices whose grouping changed in input-remapper
+2.2.0 instead (Uniq in the group key, key-less axis devices kept).
 """
 import sys
 from evdev import ecodes as e
@@ -22,13 +25,13 @@ MACROPAD_KEYS = set(range(e.KEY_1, e.KEY_0 + 1)) | {e.KEY_A, e.KEY_LEFTCTRL, e.K
 MOUSE_KEYS = {e.BTN_LEFT, e.BTN_RIGHT, e.BTN_MIDDLE}
 
 
-def dev(bus, vendor, product, name, phys, sysfs, handlers, ev, key=(), rel=(), abs_=()):
+def dev(bus, vendor, product, name, phys, sysfs, handlers, ev, key=(), rel=(), abs_=(), uniq=""):
     lines = [
         f"I: Bus={bus:04x} Vendor={vendor:04x} Product={product:04x} Version=0111",
         f'N: Name="{name}"',
         f"P: Phys={phys}",
         f"S: Sysfs={sysfs}",
-        "U: Uniq=",
+        f"U: Uniq={uniq}",
         f"H: Handlers={handlers}",
         "B: PROP=0",
         f"B: EV={bitmap(ev)}",
@@ -77,4 +80,25 @@ blocks = [
         "/devices/virtual/input/input9", "sysrq kbd event9",
         {e.EV_SYN, e.EV_KEY}, KEYBOARD_KEYS),
 ]
-sys.stdout.write("\n".join(blocks))
+BT = "/devices/virtual/misc/uhid"
+extra = [
+    # identical Bluetooth keyboards on one adapter: only Uniq tells them apart
+    dev(0x5, 0x0a0a, 0x0c0c, "fixture-bt-keyboard", "00:00:00:00:00:01",
+        f"{BT}/0005:0A0A:0C0C.0001/input/input40", "sysrq kbd leds event40",
+        KBD_EV, KEYBOARD_KEYS, uniq="00:00:00:00:00:0a"),
+    dev(0x5, 0x0a0a, 0x0c0c, "fixture-bt-keyboard", "00:00:00:00:00:01",
+        f"{BT}/0005:0A0A:0C0C.0002/input/input41", "sysrq kbd leds event41",
+        KBD_EV, KEYBOARD_KEYS, uniq="00:00:00:00:00:0b"),
+    # a keyboard whose second interface only reports a wheel (no keys)
+    dev(0x3, 0x0e0e, 0x0f0f, "fixture-combo Keyboard", "usb-0000:00:14.0-5/input0",
+        f"{USB}/1-5/1-5:1.0/0003:0E0E:0F0F.0006/input/input50", "sysrq kbd leds event50",
+        KBD_EV, KEYBOARD_KEYS),
+    dev(0x3, 0x0e0e, 0x0f0f, "fixture-combo", "usb-0000:00:14.0-5/input1",
+        f"{USB}/1-5/1-5:1.1/0003:0E0E:0F0F.0007/input/input51", "event51",
+        {e.EV_SYN, e.EV_REL}, (), {e.REL_WHEEL}),
+    # an axis-only sensor on its own
+    dev(0x18, 0x0101, 0x0202, "fixture-accelerometer", "i2c-fixture/input0",
+        "/devices/platform/fixture-accel/input/input52", "event52",
+        {e.EV_SYN, e.EV_ABS}, (), (), {e.ABS_X, e.ABS_Y, e.ABS_Z}),
+]
+sys.stdout.write("\n".join(extra if sys.argv[1:] == ["--extra"] else blocks))
