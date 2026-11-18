@@ -51,7 +51,13 @@ check_not_contains() {
 
 fakebin=$(mktemp -d)
 fakestate=$(mktemp -d)
-cleanup() { rm -rf -- "${fakebin}" "${fakestate}"; }
+client_pids=()
+cleanup() {
+  if (( ${#client_pids[@]} )); then
+    kill "${client_pids[@]}" 2>/dev/null
+  fi
+  rm -rf -- "${fakebin}" "${fakestate}"
+}
 trap cleanup EXIT
 
 # The fakes reproduce wl-clipboard 2.2.1 and xclip 0.13 diagnostics: both
@@ -59,6 +65,9 @@ trap cleanup EXIT
 # them apart.
 cat >"${fakebin}/wl-paste" <<'FAKE'
 #!/usr/bin/env bash
+if [[ -n ${FAKE_WL_SEEN:-} ]]; then
+  printf '%s\n' "${WAYLAND_DISPLAY:-}" >"${FAKE_WL_SEEN}"
+fi
 if [[ ${FAKE_WL_ALIVE:-0} != 1 ]]; then
   if [[ ${FAKE_WL_HANG:-0} == 1 ]]; then sleep 30; fi
   printf 'Failed to connect to a Wayland server: No such file or directory\n' >&2
@@ -91,6 +100,9 @@ FAKE
 
 cat >"${fakebin}/xclip" <<'FAKE'
 #!/usr/bin/env bash
+if [[ -n ${FAKE_X11_SEEN:-} ]]; then
+  printf '%s %s\n' "${DISPLAY:-}" "${XAUTHORITY:-}" >"${FAKE_X11_SEEN}"
+fi
 if [[ ${FAKE_X11_ALIVE:-0} != 1 ]]; then
   printf "Error: Can't open display: %s\n" "${DISPLAY:-}" >&2
   exit 1
@@ -311,6 +323,114 @@ out=$(printf '%s' "${secret}" | env PATH="${fakepath}" "${base_env[@]}" \
   WAYLAND_DISPLAY=wayland-0 FAKE_WL_ALIVE=1 bash "${pbcopy}" 2>&1 >/dev/null)
 check_not_contains "pbcopy never logs the payload" "${secret}" "${out}"
 printf '%s' "${fixture}" >"${FAKE_WL_DATA}"
+
+# --- a tmux shell without a display borrows the client's ---------------------
+
+# After an attach over SSH, tmux marks DISPLAY and WAYLAND_DISPLAY removed in
+# that session, so panes opened later have neither even when the desktop
+# terminal is the client in use again. The fake tmux lists the clients in
+# FAKE_TMUX_CLIENTS ("activity pid" lines); sleeping processes started with a
+# chosen environment stand in for the clients, whose /proc environ is read.
+
+# Start a stand-in client with exactly the given environment; started_pid is
+# its pid once /proc shows that environment.
+start_client() {
+  env -i "$@" "$(command -v sleep)" 300 >/dev/null 2>&1 &
+  started_pid=$!
+  client_pids+=("${started_pid}")
+  local tries=0
+  until tr '\0' '\n' <"/proc/${started_pid}/environ" 2>/dev/null |
+    grep -qxF -- "$1"; do
+    (( ++tries > 250 )) && break
+    sleep 0.02
+  done
+}
+
+if [[ -r /proc/self/environ ]]; then
+  clientbin="${fakestate}/clientbin"
+  mkdir -p "${clientbin}"
+  cat >"${clientbin}/tmux" <<'FAKE'
+#!/usr/bin/env bash
+if [[ -n ${FAKE_TMUX_CALLED:-} ]]; then : >"${FAKE_TMUX_CALLED}"; fi
+[[ ${1:-} == list-clients ]] || exit 1
+printf '%s\n' "${FAKE_TMUX_CLIENTS:-}"
+FAKE
+  chmod 755 "${clientbin}/tmux"
+
+  start_client WAYLAND_DISPLAY=wayland-7 DISPLAY=:7 XAUTHORITY=/run/desk.xauth
+  desk=${started_pid}
+  start_client DISPLAY=:8 XAUTHORITY=/run/x11.xauth
+  x11_desk=${started_pid}
+  start_client 'SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22'
+  remote=${started_pid}
+  in_tmux=(PATH="${clientbin}:${fakepath}" TMUX=/tmp/fake.sock,1,0 TMUX_PANE=%1)
+  seen="${fakestate}/seen"
+  called="${fakestate}/tmux.called"
+
+  check "pbpaste in tmux borrows the display of the client in use" wayland \
+    "$(env "${base_env[@]}" "${in_tmux[@]}" FAKE_WL_ALIVE=1 \
+       FAKE_TMUX_CLIENTS="100 ${desk}" bash "${pbpaste}" --backend)"
+  check "pbcopy in tmux borrows the display of the client in use" wayland \
+    "$(env "${base_env[@]}" "${in_tmux[@]}" FAKE_WL_ALIVE=1 \
+       FAKE_TMUX_CLIENTS="100 ${desk}" bash "${pbcopy}" --backend)"
+  rm -f "${seen}"
+  out=$(env "${base_env[@]}" "${in_tmux[@]}" FAKE_WL_ALIVE=1 \
+    FAKE_WL_SEEN="${seen}" FAKE_TMUX_CLIENTS="100 ${desk}" \
+    bash "${pbpaste}"; printf .)
+  check "pbpaste reads through the borrowed display" "${fixture}." "${out}"
+  check "pbpaste uses the client's WAYLAND_DISPLAY" wayland-7 \
+    "$(cat "${seen}" 2>/dev/null)"
+  rm -f "${FAKE_WL_SINK}" "${FAKE_BACKEND_USED}"
+  printf 'hello' | env "${base_env[@]}" "${in_tmux[@]}" FAKE_WL_ALIVE=1 \
+    FAKE_TMUX_CLIENTS="100 ${desk}" bash "${pbcopy}" >/dev/null
+  check "pbcopy writes through the borrowed display" hello \
+    "$(cat "${FAKE_WL_SINK}" 2>/dev/null)"
+
+  check "pbpaste borrows an X11-only client display" x11 \
+    "$(env "${base_env[@]}" "${in_tmux[@]}" FAKE_X11_ALIVE=1 \
+       FAKE_TMUX_CLIENTS="100 ${x11_desk}" bash "${pbpaste}" --backend)"
+  rm -f "${seen}"
+  env "${base_env[@]}" "${in_tmux[@]}" FAKE_X11_ALIVE=1 \
+    FAKE_X11_SEEN="${seen}" FAKE_TMUX_CLIENTS="100 ${x11_desk}" \
+    bash "${pbpaste}" >/dev/null
+  check "pbpaste uses the client's DISPLAY and XAUTHORITY" \
+    ":8 /run/x11.xauth" "$(cat "${seen}" 2>/dev/null)"
+
+  check "pbpaste borrows nothing from a client without a display" none \
+    "$(env "${base_env[@]}" "${in_tmux[@]}" FAKE_WL_ALIVE=1 \
+       FAKE_TMUX_CLIENTS="100 ${remote}" bash "${pbpaste}" --backend)"
+  check "pbcopy keeps osc52 when the client in use came over ssh" osc52 \
+    "$(env "${base_env[@]}" "${in_tmux[@]}" FAKE_WL_ALIVE=1 \
+       FAKE_TMUX_CLIENTS=$'200 '"${desk}"$'\n300 '"${remote}" \
+       bash "${pbcopy}" --backend)"
+  check "the most recently active client decides" wayland \
+    "$(env "${base_env[@]}" "${in_tmux[@]}" FAKE_WL_ALIVE=1 \
+       FAKE_TMUX_CLIENTS=$'300 '"${desk}"$'\n200 '"${remote}" \
+       bash "${pbpaste}" --backend)"
+
+  rm -f "${seen}" "${called}"
+  env "${base_env[@]}" "${in_tmux[@]}" WAYLAND_DISPLAY=wayland-0 \
+    FAKE_WL_ALIVE=1 FAKE_WL_SEEN="${seen}" FAKE_TMUX_CALLED="${called}" \
+    FAKE_TMUX_CLIENTS="100 ${desk}" bash "${pbpaste}" >/dev/null
+  check "a shell with its own display keeps it" wayland-0 \
+    "$(cat "${seen}" 2>/dev/null)"
+  check "a shell with its own display does not ask tmux" absent \
+    "$([[ -e ${called} ]] && echo present || echo absent)"
+
+  check "outside tmux nothing is borrowed" none \
+    "$(env "${base_env[@]}" PATH="${clientbin}:${fakepath}" TMUX_PANE=%1 \
+       FAKE_WL_ALIVE=1 FAKE_TMUX_CLIENTS="100 ${desk}" \
+       bash "${pbpaste}" --backend)"
+  rm -f "${called}"
+  check "an ssh shell in tmux keeps osc52" osc52 \
+    "$(env "${base_env[@]}" "${in_tmux[@]}" SSH_TTY=/dev/pts/9 \
+       FAKE_WL_ALIVE=1 FAKE_TMUX_CALLED="${called}" \
+       FAKE_TMUX_CLIENTS="100 ${desk}" bash "${pbcopy}" --backend)"
+  check "an ssh shell does not ask tmux" absent \
+    "$([[ -e ${called} ]] && echo present || echo absent)"
+else
+  printf 'SKIP: no /proc; tmux client display borrowing not exercised\n' >&2
+fi
 
 # --- callable from a plain POSIX shell and from tmux run-shell ---------------
 

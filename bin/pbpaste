@@ -59,6 +59,48 @@ run_bounded() {
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# tmux copies DISPLAY and WAYLAND_DISPLAY from whichever client last attached
+# to a session (update-environment). After an attach over SSH the session
+# marks both removed, so panes opened later start with no display even once
+# the desktop terminal is the client in use again. A shell with neither takes
+# them from the client most recently active on its own session, as found in
+# that client's environment. A client without a display (an SSH login) adds
+# nothing, so remote use keeps its behavior; a borrowed display is still
+# probed before it is used.
+adopt_client_display() {
+  local limit=$1
+  [[ -z ${WAYLAND_DISPLAY:-} && -z ${DISPLAY:-} ]] || return 0
+  [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} && -r /proc/self/environ ]] || return 0
+  have tmux || return 0
+  local clients activity pid best=-1 client=''
+  clients=$(run_bounded "${limit}" tmux list-clients -t "${TMUX_PANE}" \
+    -F '#{client_activity} #{client_pid}' 2>/dev/null) || return 0
+  while read -r activity pid; do
+    [[ ${activity} =~ ^[0-9]+$ && ${pid} =~ ^[0-9]+$ ]] || continue
+    if (( activity > best )); then
+      best=${activity}
+      client=${pid}
+    fi
+  done <<<"${clients}"
+  [[ -n ${client} && -r /proc/${client}/environ ]] || return 0
+  local entry wayland='' display='' xauthority='' runtime=''
+  while IFS= read -r -d '' entry; do
+    case ${entry} in
+      WAYLAND_DISPLAY=*) wayland=${entry#*=} ;;
+      DISPLAY=*) display=${entry#*=} ;;
+      XAUTHORITY=*) xauthority=${entry#*=} ;;
+      XDG_RUNTIME_DIR=*) runtime=${entry#*=} ;;
+    esac
+  done <"/proc/${client}/environ"
+  [[ -n ${wayland}${display} ]] || return 0
+  [[ -z ${wayland} ]] || export WAYLAND_DISPLAY="${wayland}"
+  [[ -z ${display} ]] || export DISPLAY="${display}"
+  [[ -z ${xauthority} ]] || export XAUTHORITY="${xauthority}"
+  [[ -n ${XDG_RUNTIME_DIR:-} || -z ${runtime} ]] \
+    || export XDG_RUNTIME_DIR="${runtime}"
+  return 0
+}
+
 # A backend counts as usable only when it answers a bounded metadata probe.
 # Presence of the binary is not evidence of a live graphical session.
 # An empty clipboard is an answer: wl-paste reports "Nothing is copied" and
@@ -112,6 +154,10 @@ if [[ ${mode} == tmux-buffer ]]; then
   # show-buffer reproduces the buffer bytes; save-buffer to stdout adds nothing.
   run_bounded "${PBPASTE_READ_TIMEOUT}" tmux save-buffer -
   exit $?
+fi
+
+if [[ -z ${SSH_TTY:-} ]]; then
+  adopt_client_display "${PBPASTE_PROBE_TIMEOUT}"
 fi
 
 backend=""
