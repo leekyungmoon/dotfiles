@@ -76,8 +76,9 @@ tm("-f", "/dev/null", "new-session", "-d", "-s", "t", "-x", "60", "-y", "15",
 tm("set", "-s", "escape-time", "0")
 tm("source-file", conf)
 
-expect("copy-command is the pbcopy shim", "$HOME/.dotfiles/bin/pbcopy",
-       tm("show", "-sv", "copy-command"))
+configured = tm("show", "-sv", "copy-command")
+expect("copy-command tries wl-copy, xclip, xsel and pbcopy", True,
+       all(tool in configured for tool in ("wl-copy", "xclip", "xsel", "pbcopy")))
 expect("mouse drag copies through copy-command", "copy-pipe-and-cancel",
        tm("list-keys", "-T", "copy-mode-vi", "MouseDragEnd1Pane").split()[-1])
 
