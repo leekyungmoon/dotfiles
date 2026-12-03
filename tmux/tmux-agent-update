@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Mark each tmux window with the state of the AI coding agents in its panes
+# (🙋 waiting for you, ⏳ working, 💤 idle); see tmux_agent_update.py.
+#
+#   tmux-agent-update [-S session]  scan every window of the server; -S comes
+#                                   from the statusbar call and is ignored
+#   tmux-agent-update --print       print what is detected, change nothing
+#   tmux-agent-update --clear       remove the marks from every window
+#
+# tmux/statusbar.tmux runs this from status-right every status-interval. This
+# gate keeps that cheap: a scan runs at most once per TMUX_AGENT_SCAN_INTERVAL
+# seconds (default 3) and never twice at once. Its stamp, lock and last
+# marks live per tmux server under $XDG_RUNTIME_DIR (else /tmp).
+
+umask 077
+
+socket=${TMUX%%,*}
+if [[ -z ${socket} ]]; then
+  socket=$(tmux display-message -p '#{socket_path}' 2>/dev/null) || exit 0
+fi
+run_dir="${XDG_RUNTIME_DIR:-/tmp}/tmux-agent-update-${UID}/${socket//\//%}"
+mkdir -p -- "${run_dir}" 2>/dev/null || exit 0
+
+case ${1:-} in
+  --print|--clear) ;;
+  *)
+    last=0
+    [[ -r ${run_dir}/stamp ]] && read -r last < "${run_dir}/stamp"
+    (( EPOCHSECONDS - ${last:-0} < ${TMUX_AGENT_SCAN_INTERVAL:-3} )) && exit 0
+    exec 9> "${run_dir}/lock"
+    flock -n 9 || exit 0
+    printf '%s\n' "${EPOCHSECONDS}" > "${run_dir}/stamp"
+    ;;
+esac
+
+TMUX_AGENT_UPDATE_DIR=${run_dir} exec python3 -I -B \
+  "$(dirname -- "${BASH_SOURCE[0]}")/tmux_agent_update.py" "$@"

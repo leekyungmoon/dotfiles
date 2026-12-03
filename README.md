@@ -190,6 +190,7 @@ See [installation, offline preparation and recovery](docs/SSH-DOTFILES.md).
 - 📋 `pbcopy` / `pbpaste` on Linux — Wayland, X11, and OSC52 over SSH
 - 🪟 tmux: `Ctrl+A` prefix, `s` / `v` splits, smart `Ctrl+V`, `tl` `tn` `ta` `tk` `td` `trn`
 - 💾 tmux sessions auto-saved and restored at login, Codex / Claude included
+- 🤖 tmux window tabs show each Claude / Codex / Copilot agent's state: ⏳ working, 🙋 waiting for you, 💤 idle ([details](docs/tmux-agent-status.ko.md))
 - 🧭 GNOME navigation and `Ctrl+Super+←/→` tab switching ([shortcuts](docs/SHORTCUTS.md))
 
 

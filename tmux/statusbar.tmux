@@ -94,13 +94,17 @@ main() {
   # [hidden] AI agent status integration (background scan)
   # Prints nothing, but run the command periodically (status-interval) as a side effect:
   # window-scoped varaibles: @agent_kind_color, @agent_status_emoji
-  # TODO: separate this out to a `tmux-agents` plugin.
-  if command -v "tmux-agent-update" 2>&1 > /dev/null; then  # private preview for now :)
-    status_right+="#(tmux-agent-update -S $session_name)"
+  # The scanner ships next to this file (see tmux-agent-update);
+  # `set -g @agent_status off` before this script runs turns it off.
+  local agent_update="$cwd/tmux-agent-update"
+  if [ "$(tmux show-options -gqv @agent_status)" != "off" ] && [ -x "$agent_update" ]; then
+    status_right+="#($agent_update -S $session_name)"
+    tmux set -gqu @agent_status_emoji
     tmux set -g @status_window_color "#{?#{@agent_kind_color},#{@agent_kind_color},${theme_color_base}}"
     tmux set -g @status_window_num_color "#{?#{@agent_kind_color},#ffffff,#5fffff}"
   else
     tmux set -g @agent_status_emoji ''
+    if [ -x "$agent_update" ]; then "$agent_update" --clear > /dev/null 2>&1 || true; fi
   fi
 
   tmux set -g status-right "$status_right"
