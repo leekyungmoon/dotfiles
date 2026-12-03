@@ -168,7 +168,9 @@ if wezterm.target_triple:find('linux') then
 end
 
 -- iTerm2-style copy mode: Alt-Shift-C on Linux, Shift-Cmd-C on macOS, inside
--- and outside tmux. Uses config.colors and config.keys from above.
+-- and outside tmux. Uses config.colors and config.keys from above. The module
+-- comes from github.com/leekyungmoon/linux-terminal-copy-mode (git submodule).
+package.path = wezterm.home_dir .. '/.dotfiles/vendor/linux-terminal-copy-mode/wezterm/?.lua;' .. package.path
 require('iterm2_copy_mode').apply(config)
 
 return config

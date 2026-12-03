@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Acceptance tests for config/wezterm/iterm2_copy_mode.lua as loaded by
-# config/wezterm/wezterm.lua: the keys WezTerm ends up with, read back with
+# Acceptance tests for the copy mode module of vendor/linux-terminal-copy-mode as
+# loaded by config/wezterm/wezterm.lua: the keys WezTerm ends up with, read back with
 # `wezterm show-keys`, which evaluates the config without opening a window.
 
 set -uo pipefail
