@@ -99,10 +99,76 @@ function M.setup_debug()
 end
 
 
+-- Linux: the look and keys of the GNOME Terminal profile that WezTerm replaces
+-- there, so that switching terminals changes as little as possible.
+local function linux_overrides()
+  local act = wezterm.action
+  -- Hosts reached over ssh (robots, servers) know xterm-256color, not wezterm.
+  config.term = 'xterm-256color'
+  -- GNOME Terminal starts a plain (non-login) shell; WezTerm would use -l.
+  config.default_prog = { os.getenv('SHELL') or '/usr/bin/zsh' }
+  -- Keep the desktop's ssh-agent (GNOME keyring) in SSH_AUTH_SOCK, as GNOME
+  -- Terminal does, instead of WezTerm's own agent proxy socket.
+  config.mux_enable_ssh_agent = false
+
+  -- GNOME Terminal used the system monospace font, Ubuntu Sans Mono 13.
+  config.font = wezterm.font_with_fallback {
+    'Ubuntu Sans Mono',
+    'JetBrainsMono Nerd Font Mono',  -- p10k icons
+    'Noto Sans Mono CJK KR',  -- for Korean (한글) letters
+  }
+  config.font_rules = {}
+  config.font_size = 13
+  config.cell_width = 1.0
+  config.line_height = 1.0
+
+  -- GNOME Terminal's colours here: Ubuntu's aubergine theme and the profile's
+  -- palette. The selection uses the same blue as tmux's copy mode (mode-style
+  -- in tmux.conf).
+  config.colors = {
+    foreground = '#ffffff',
+    background = '#300a24',
+    cursor_bg = '#ffffff',
+    cursor_fg = '#300a24',
+    cursor_border = '#ffffff',
+    selection_bg = '#0087af',
+    selection_fg = '#ffffff',
+    ansi = { '#171421', '#c01c28', '#26a269', '#a2734c', '#12488b', '#a347ba', '#2aa1b3', '#d0cfcc' },
+    brights = { '#5e5c64', '#f66151', '#33da7a', '#e9ad0c', '#2a7bde', '#c061cb', '#33c7de', '#ffffff' },
+  }
+  config.bold_brightens_ansi_colors = 'No'
+  -- The GNOME cursor blinks; blink on and off without fading.
+  config.default_cursor_style = 'BlinkingBlock'
+  config.cursor_blink_ease_in = 'Constant'
+  config.cursor_blink_ease_out = 'Constant'
+
+  -- GNOME on Wayland draws no title bar for WezTerm, so show minimise,
+  -- maximise and close buttons in a tab bar that is always there.
+  config.window_decorations = 'INTEGRATED_BUTTONS|RESIZE'
+  config.hide_tab_bar_if_only_one_tab = false
+
+  -- GNOME Terminal shortcuts of this profile. Ctrl+PageUp/PageDown and
+  -- Ctrl+Shift+C/V are WezTerm defaults already.
+  table.insert(config.keys, { mods = 'CTRL', key = 't', action = act.SpawnTab 'CurrentPaneDomain' })
+  table.insert(config.keys, { mods = 'CTRL', key = 'w', action = act.CloseCurrentTab { confirm = true } })
+  table.insert(config.keys, { mods = 'CTRL|SHIFT', key = 'T', action = act.SpawnWindow })
+end
+
+
 -- Invoke all the M.setup_xxx functions.
 for key, _ in pairs(M) do
   if string.sub(key, 1, 5) == 'setup' then
     M[key]()
   end
 end
+
+-- After every setup_xxx (pairs() visits them in no fixed order), so these win.
+if wezterm.target_triple:find('linux') then
+  linux_overrides()
+end
+
+-- iTerm2-style copy mode: Alt-Shift-C on Linux, Shift-Cmd-C on macOS, inside
+-- and outside tmux. Uses config.colors and config.keys from above.
+require('iterm2_copy_mode').apply(config)
+
 return config

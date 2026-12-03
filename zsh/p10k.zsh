@@ -1512,6 +1512,11 @@
   #               typed after changing current working directory.
   typeset -g POWERLEVEL9K_TRANSIENT_PROMPT=off
 
+  # Mark prompts and command output with OSC 133 so that tmux copy mode can
+  # jump between prompts with [ and ] (tmux/copy-mode.conf), like iTerm2's
+  # marks. On macOS, iTerm2's shell integration already turns this on.
+  typeset -g POWERLEVEL9K_TERM_SHELL_INTEGRATION=true
+
   # Instant prompt mode.
   #
   #   - off:     Disable instant prompt. Choose this if you've tried instant prompt and found
