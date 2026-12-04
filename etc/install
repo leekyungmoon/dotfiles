@@ -66,10 +66,10 @@ EOF
   # In place when this very file, resolved, is ~/.dotfiles/etc/install ('curl
   # | bash' has no file: BASH_SOURCE is "main" there). Only bash's own
   # BASH_SOURCE counts, never one from the environment.
-  [[ "${BASH_SOURCE@a}" == *a* ]] || _die "BASH_SOURCE is set in the environment; unset it and rerun."
+  _own_bash_source || _die "BASH_SOURCE is set in the environment; unset it and rerun."
   local in_place=0 self="" checkout=""
-  if self="$(readlink -e -- "${BASH_SOURCE[0]}" 2> /dev/null)" \
-      && checkout="$(readlink -e -- "$dest" 2> /dev/null)" \
+  if self="$(_realpath "${BASH_SOURCE[0]}" 2> /dev/null)" \
+      && checkout="$(_realpath "$dest" 2> /dev/null)" \
       && [[ "$self" == "$checkout/etc/install" ]]; then
     in_place=1
   fi
@@ -80,40 +80,44 @@ EOF
     _die "do not run this as root (or with sudo). Run it as your normal user; sudo is asked only for apt."
   fi
 
-  # Check the platform: an Ubuntu LTS release below on amd64/arm64. Keep the
-  # list equal to SUPPORTED_RELEASES in installer/platform.py (a unit test
-  # compares them); install.py checks it again.
-  local supported_releases=(22.04 24.04 26.04)
-  local supported_text="${supported_releases[*]}"
-  local supported_head="${supported_text% *}"
-  supported_text="${supported_head// /, } or ${supported_text##* }"
-  [[ -r /etc/os-release ]] || _die "cannot read /etc/os-release"
-  local os_id os_version arch
-  os_id="$(. /etc/os-release && echo "${ID:-}")"
-  os_version="$(. /etc/os-release && echo "${VERSION_ID:-}")"
-  [[ "$os_id" == ubuntu ]] || _die "unsupported distribution '$os_id'; Ubuntu ${supported_text} is required."
-  [[ " ${supported_releases[*]} " == *" ${os_version} "* ]] \
-    || _die "unsupported Ubuntu release '$os_version'; ${supported_text} is required."
-  arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
-  case "$arch" in
-    amd64 | x86_64 | arm64 | aarch64) ;;
-    *) _die "unsupported architecture '$arch'; amd64 or arm64 is required." ;;
-  esac
+  if [[ "$(uname -s)" == Darwin ]]; then
+    _check_macos
+  else
+    # Check the platform: an Ubuntu LTS release below on amd64/arm64. Keep the
+    # list equal to SUPPORTED_RELEASES in installer/platform.py (a unit test
+    # compares them); install.py checks it again.
+    local supported_releases=(22.04 24.04 26.04)
+    local supported_text="${supported_releases[*]}"
+    local supported_head="${supported_text% *}"
+    supported_text="${supported_head// /, } or ${supported_text##* }"
+    [[ -r /etc/os-release ]] || _die "cannot read /etc/os-release"
+    local os_id os_version arch
+    os_id="$(. /etc/os-release && echo "${ID:-}")"
+    os_version="$(. /etc/os-release && echo "${VERSION_ID:-}")"
+    [[ "$os_id" == ubuntu ]] || _die "unsupported distribution '$os_id'; Ubuntu ${supported_text} or macOS is required."
+    [[ " ${supported_releases[*]} " == *" ${os_version} "* ]] \
+      || _die "unsupported Ubuntu release '$os_version'; ${supported_text} is required."
+    arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+    case "$arch" in
+      amd64 | x86_64 | arm64 | aarch64) ;;
+      *) _die "unsupported architecture '$arch'; amd64 or arm64 is required." ;;
+    esac
 
-  # Check minimal dependencies; install the missing ones with sudo apt-get.
-  local missing=()
-  command -v git &> /dev/null || missing+=(git)
-  if ! command -v curl &> /dev/null && ! command -v wget &> /dev/null; then missing+=(curl); fi
-  command -v python3 &> /dev/null || missing+=(python3)
-  [[ -e /etc/ssl/certs/ca-certificates.crt ]] || missing+=(ca-certificates)
-  if (( ${#missing[@]} > 0 )); then
-    echo "Missing: ${missing[*]}. Installing git curl ca-certificates python3 with sudo apt-get."
-    echo "Please type your password if sudo asks for it."
-    command -v sudo &> /dev/null || _die "sudo not found. Ask an administrator to run: apt-get install -y git curl ca-certificates python3"
-    local tty_in=/dev/null
-    if [[ -t 0 ]]; then tty_in=/dev/stdin; elif { : < /dev/tty; } 2> /dev/null; then tty_in=/dev/tty; fi
-    { sudo apt-get update && sudo apt-get install -y git curl ca-certificates python3; } < "$tty_in" \
-      || _die "sudo apt-get install failed (sudo refused or apt unavailable). Install git curl ca-certificates python3 and rerun."
+    # Check minimal dependencies; install the missing ones with sudo apt-get.
+    local missing=()
+    command -v git &> /dev/null || missing+=(git)
+    if ! command -v curl &> /dev/null && ! command -v wget &> /dev/null; then missing+=(curl); fi
+    command -v python3 &> /dev/null || missing+=(python3)
+    [[ -e /etc/ssl/certs/ca-certificates.crt ]] || missing+=(ca-certificates)
+    if (( ${#missing[@]} > 0 )); then
+      echo "Missing: ${missing[*]}. Installing git curl ca-certificates python3 with sudo apt-get."
+      echo "Please type your password if sudo asks for it."
+      command -v sudo &> /dev/null || _die "sudo not found. Ask an administrator to run: apt-get install -y git curl ca-certificates python3"
+      local tty_in=/dev/null
+      if [[ -t 0 ]]; then tty_in=/dev/stdin; elif { : < /dev/tty; } 2> /dev/null; then tty_in=/dev/tty; fi
+      { sudo apt-get update && sudo apt-get install -y git curl ca-certificates python3; } < "$tty_in" \
+        || _die "sudo apt-get install failed (sudo refused or apt unavailable). Install git curl ca-certificates python3 and rerun."
+    fi
   fi
   python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' \
     || _die "python3 3.10 or newer is required."
@@ -159,8 +163,11 @@ EOF
 
   if [[ "$existing" == here ]]; then
     # The submodules a plain 'git clone' left out ('-' lines have no suffix).
-    local unfetched=()
-    mapfile -t unfetched < <(git -C "$dest" submodule status 2> /dev/null \
+    # A read loop rather than mapfile, which macOS's bash 3.2 lacks.
+    local unfetched=() unfetched_path
+    while IFS= read -r unfetched_path; do
+      unfetched+=("$unfetched_path")
+    done < <(git -C "$dest" submodule status 2> /dev/null \
       | sed -n 's/^-[0-9a-f]* //p')
     if (( ${#unfetched[@]} > 0 )); then
       git -C "$dest" submodule update --init --recursive --jobs 8 -- "${unfetched[@]}"
@@ -199,8 +206,8 @@ EOF
       echo "Moved the existing $dest to $backup/dotfiles (nothing was deleted)."
       set -x
     fi
-    if ! mv -T -- "$fresh" "$dest"; then
-      if [[ "$existing" == move ]] && mv -T -- "$backup/dotfiles" "$dest"; then
+    if ! _rename_onto "$fresh" "$dest"; then
+      if [[ "$existing" == move ]] && _rename_onto "$backup/dotfiles" "$dest"; then
         _die "cannot move the new clone into place; $dest was put back."
       fi
       _die "cannot move the new clone into place."
@@ -268,6 +275,73 @@ _exec_new_shell() {
   # 'bash -s' would read the rest of its script from there. Stop here.
   echo "could not start ${shell_bin}" >&2
   exit 0
+}
+
+# macOS: an Apple silicon Mac on macOS 15 or later (MACOS_MIN_MAJOR in
+# installer/platform.py; a unit test compares them), the Xcode Command Line
+# Tools (git) and Homebrew. Homebrew is never installed from here: its own
+# installer asks for an administrator password. A python3 3.10+ comes from
+# Homebrew when the one on PATH is older (the Command Line Tools ship 3.9).
+_check_macos() {
+  local macos_min_major=15
+  local version major arch brew brew_bin
+  version="$(sw_vers -productVersion 2> /dev/null || true)"
+  major="${version%%.*}"
+  [[ "$major" =~ ^[0-9]+$ ]] || _die "cannot read the macOS version (sw_vers -productVersion)."
+  (( major >= macos_min_major )) \
+    || _die "unsupported macOS $version; macOS $macos_min_major or later is required."
+  arch="$(uname -m)"
+  if [[ "$arch" == x86_64 && "$(sysctl -n sysctl.proc_translated 2> /dev/null)" == 1 ]]; then
+    _die "this shell runs under Rosetta (x86_64); run the installer from a native arm64 terminal."
+  fi
+  [[ "$arch" == arm64 ]] || _die "unsupported Mac architecture '$arch'; Apple silicon (arm64) is required."
+  xcode-select -p > /dev/null 2>&1 \
+    || _die "the Xcode Command Line Tools (git) are missing. Install them with 'xcode-select --install', then rerun."
+  brew="$(command -v brew 2> /dev/null || true)"
+  if [[ -z "$brew" && -x /opt/homebrew/bin/brew ]]; then brew=/opt/homebrew/bin/brew; fi
+  if [[ -z "$brew" ]]; then
+    _die "Homebrew is not installed. Install it with
+  /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"
+then open a new terminal and rerun."
+  fi
+  # Homebrew's bin first, as zsh/zshenv does at login.
+  brew_bin="${brew%/brew}"
+  case ":$PATH:" in
+    *":$brew_bin:"*) ;;
+    *) export PATH="$brew_bin:$PATH" ;;
+  esac
+  if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2> /dev/null; then
+    echo "python3 3.10 or newer is missing. Installing it with Homebrew: brew install python"
+    "$brew" install python || _die "brew install python failed. Install python3 3.10 or newer and rerun."
+    hash -r
+  fi
+}
+
+# Only bash's own BASH_SOURCE (an array) counts, never a string exported in
+# the environment. 'declare -p' tells them apart on macOS's bash 3.2 too,
+# which has no ${BASH_SOURCE@a}.
+_own_bash_source() {
+  local declared
+  declared="$(declare -p BASH_SOURCE 2> /dev/null)" || return 1
+  [[ "$declared" == "declare -a"* ]]
+}
+
+# The physical path of an existing file, as GNU 'readlink -e' prints it.
+# macOS has no -e; its readlink -f (macOS 12.3 and later) resolves the same
+# way once the path is known to exist.
+_realpath() {
+  [[ -e "$1" ]] && readlink -f -- "$1"
+}
+
+# Rename a directory to a path that must not be an existing directory, never
+# into it (mv -T). macOS's mv has no -T; rename(2) through python3, checked
+# above, behaves the same.
+_rename_onto() {
+  if [[ "$(uname -s)" == Darwin ]]; then
+    python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$1" "$2"
+  else
+    mv -T -- "$1" "$2"
+  fi
 }
 
 # Remove the temporary sibling clone (only ever a path this run created).

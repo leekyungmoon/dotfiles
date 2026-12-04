@@ -204,6 +204,9 @@ class RealGpgTests(unittest.TestCase):
         cls.home = Path(tempfile.mkdtemp(prefix="pdg"))
         os.chmod(cls.home, 0o700)
         cls.env = {"GNUPGHOME": str(cls.home), "PATH": "/usr/bin:/bin", "HOME": str(cls.home)}
+        if shutil.which("gpg", path=cls.env["PATH"]) is None:
+            shutil.rmtree(cls.home, ignore_errors=True)
+            raise unittest.SkipTest("gpg is not in /usr/bin:/bin (macOS ships none)")
 
         def gpg(*args, data=None):
             return subprocess.run(["gpg", "--homedir", str(cls.home), "--batch", "--quiet",

@@ -461,11 +461,11 @@ def _available_packages():
 def install_local(target, force=False, argv=()):
     '''
     Install pinned tools from manifests/tools.json into ~/.local (without sudo).
-    Available only in Linux.
+    Available on Linux and macOS, the platforms the installer supports.
     '''
 
-    if not sys.platform.startswith('linux'):
-        print("Error: only available on linux systems.")
+    if not (sys.platform.startswith('linux') or sys.platform == 'darwin'):
+        print("Error: only available on Linux and macOS.")
         sys.exit(1)
 
     if not isinstance(target, (list, tuple)):

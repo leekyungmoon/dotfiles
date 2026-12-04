@@ -8,6 +8,7 @@ import re
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -87,14 +88,14 @@ class SupportedPlatformTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "os-release"
             path.write_text('ID=ubuntu\nVERSION_ID="22.04"\n', encoding="utf-8")
-            detected = plat.detect_platform(path)
+            detected = plat.detect_platform(path, sysname="Linux")
         self.assertEqual((detected.distribution, detected.release),
                          ("ubuntu", "22.04"))
         self.assertIn(detected.architecture, plat.SUPPORTED_ARCHITECTURES)
 
     def test_detect_platform_missing_file(self):
         with self.assertRaises(plat.PlatformError):
-            plat.detect_platform(Path("/nonexistent/os-release"))
+            plat.detect_platform(Path("/nonexistent/os-release"), sysname="Linux")
 
     def test_etc_install_accepts_the_same_releases(self):
         # etc/install runs before any checkout exists, so it carries its own
@@ -112,6 +113,94 @@ class SupportedPlatformTests(unittest.TestCase):
         self.assertEqual(set(packages["release_notes"]), set(plat.SUPPORTED_RELEASES))
         gnome = json.loads((REPO_ROOT / "desktop" / "gnome-settings.json").read_text("utf-8"))
         self.assertEqual(set(gnome["releases"]), set(plat.SUPPORTED_RELEASES))
+
+
+def system_version_plist(directory: Path, version: str | None) -> Path:
+    import plistlib
+
+    path = Path(directory) / "SystemVersion.plist"
+    data = {"ProductName": "macOS", "ProductBuildVersion": "25F000"}
+    if version is not None:
+        data["ProductVersion"] = version
+    path.write_bytes(plistlib.dumps(data))
+    return path
+
+
+class MacOSPlatformTests(unittest.TestCase):
+    def test_supported_releases_and_architecture(self):
+        for release in ("15.0", "15.7.3", "26.5.2", "27", "27.1"):
+            platform = plat.Platform(plat.MACOS, release, "arm64")
+            with self.subTest(release=release):
+                self.assertTrue(platform.is_macos)
+                self.assertTrue(platform.is_supported)
+                plat.require_supported_platform(platform)
+
+    def test_rejections_name_the_reason(self):
+        cases = {
+            plat.Platform(plat.MACOS, "14.7", "arm64"): "macOS 15 or later",
+            plat.Platform(plat.MACOS, "10.16", "arm64"): "macOS 15 or later",
+            plat.Platform(plat.MACOS, "", "arm64"): "macOS 15 or later",
+            plat.Platform(plat.MACOS, "26.5.2", "amd64"): "Intel (x86_64)",
+        }
+        for platform, needle in cases.items():
+            with self.subTest(platform=platform):
+                self.assertFalse(platform.is_supported)
+                with self.assertRaises(plat.PlatformError) as ctx:
+                    plat.require_supported_platform(platform)
+                self.assertIn(needle, str(ctx.exception))
+
+    def test_artifact_key_never_picks_a_linux_build_on_a_mac(self):
+        self.assertEqual(plat.Platform(plat.MACOS, "26.5.2", "arm64").artifact_key,
+                         "darwin-arm64")
+        self.assertEqual(plat.Platform("ubuntu", "24.04", "arm64").artifact_key, "arm64")
+        self.assertEqual(plat.Platform("ubuntu", "24.04", "amd64").artifact_key, "amd64")
+        self.assertFalse(plat.Platform("ubuntu", "24.04", "arm64").is_macos)
+
+    def test_detect_platform_on_darwin_reads_system_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plist = system_version_plist(Path(tmp), "26.5.2")
+            with unittest.mock.patch.object(plat.os, "uname") as uname:
+                uname.return_value = os.uname_result(
+                    ("Darwin", "mac", "25.5.0", "Darwin Kernel", "arm64"))
+                detected = plat.detect_platform(sysname="Darwin",
+                                                system_version_path=plist)
+        self.assertEqual(detected, plat.Platform(plat.MACOS, "26.5.2", "arm64"))
+
+    def test_darwin_ignores_a_missing_os_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plist = system_version_plist(Path(tmp), "15.6")
+            with unittest.mock.patch.object(plat.os, "uname") as uname:
+                uname.return_value = os.uname_result(
+                    ("Darwin", "mac", "24.6.0", "Darwin Kernel", "arm64"))
+                detected = plat.detect_platform(Path("/nonexistent/os-release"),
+                                                sysname="Darwin",
+                                                system_version_path=plist)
+        self.assertEqual(detected.release, "15.6")
+
+    def test_unreadable_or_incomplete_system_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(plat.PlatformError):
+                plat.detect_macos_release(Path(tmp) / "missing.plist")
+            with self.assertRaises(plat.PlatformError):
+                plat.detect_macos_release(system_version_plist(Path(tmp), None))
+            garbage = Path(tmp) / "garbage.plist"
+            garbage.write_bytes(b"not a plist")
+            with self.assertRaises(plat.PlatformError):
+                plat.detect_macos_release(garbage)
+
+    def test_rosetta_python_is_refused_with_the_fix(self):
+        with self.assertRaises(plat.PlatformError) as ctx:
+            plat.detect_macos_architecture("x86_64", translated=lambda: True)
+        self.assertIn("/opt/homebrew/bin/python3", str(ctx.exception))
+        self.assertEqual(plat.detect_macos_architecture("x86_64", translated=lambda: False),
+                         "amd64")
+        self.assertEqual(plat.detect_macos_architecture("arm64", translated=lambda: True),
+                         "arm64")
+
+    def test_etc_install_keeps_the_same_macos_minimum(self):
+        text = (REPO_ROOT / "etc" / "install").read_text(encoding="utf-8")
+        found = re.findall(r"^\s*local macos_min_major=([0-9]+)$", text, re.MULTILINE)
+        self.assertEqual(found, [str(plat.MACOS_MIN_MAJOR)])
 
 
 class ResolveTargetTests(unittest.TestCase):

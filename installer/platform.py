@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import plistlib
 import pwd
 import re
 import subprocess
@@ -20,6 +21,15 @@ from pathlib import Path
 # desktop/gnome-settings.json. etc/install keeps the same list.
 SUPPORTED_RELEASES = ("22.04", "24.04", "26.04")
 SUPPORTED_ARCHITECTURES = ("amd64", "arm64")
+
+# macOS: this major release or later, on Apple silicon only. Homebrew supplies
+# the packages (manifests/packages.json "homebrew"), and every pinned tool in
+# manifests/tools.json has a darwin-arm64 artifact. Intel Macs would need a
+# second set of artifacts; etc/install keeps the same minimum.
+MACOS = "macos"
+MACOS_MIN_MAJOR = 15
+SUPPORTED_MACOS_ARCHITECTURES = ("arm64",)
+SYSTEM_VERSION_PLIST = Path("/System/Library/CoreServices/SystemVersion.plist")
 
 # dpkg architecture -> canonical name. Anything else is unsupported rather than
 # guessed; a wrong guess would download the wrong binary artifacts.
@@ -44,7 +54,24 @@ class Platform:
     architecture: str
 
     @property
+    def is_macos(self) -> bool:
+        return self.distribution == MACOS
+
+    @property
+    def artifact_key(self) -> str:
+        """The key of this platform's binaries in manifests/tools.json.
+
+        Linux artifacts keep their dpkg architecture names; macOS ones are
+        ``darwin-<arch>``, so a Mac can never pick a Linux build.
+        """
+
+        return f"darwin-{self.architecture}" if self.is_macos else self.architecture
+
+    @property
     def is_supported(self) -> bool:
+        if self.is_macos:
+            return (macos_release_supported(self.release)
+                    and self.architecture in SUPPORTED_MACOS_ARCHITECTURES)
         return (
             self.distribution == "ubuntu"
             and self.release in SUPPORTED_RELEASES
@@ -140,7 +167,59 @@ def detect_architecture() -> str:
     return normalize_architecture(completed.stdout)
 
 
-def detect_platform(os_release_path: Path | None = None) -> Platform:
+def macos_release_supported(release: str) -> bool:
+    match = re.match(r"^([0-9]+)(\.[0-9]+){0,2}$", release.strip())
+    return bool(match) and int(match.group(1)) >= MACOS_MIN_MAJOR
+
+
+def detect_macos_release(plist_path: Path | None = None) -> str:
+    """ProductVersion (e.g. ``26.5.2``), read the way ``sw_vers`` reads it."""
+
+    path = plist_path or SYSTEM_VERSION_PLIST
+    try:
+        with open(path, "rb") as handle:
+            data = plistlib.load(handle)
+    except (OSError, plistlib.InvalidFileException, ValueError) as exc:
+        raise PlatformError(f"cannot read the macOS version from {path}: {exc}") from exc
+    version = str(data.get("ProductVersion", "")).strip() if isinstance(data, dict) else ""
+    if not version:
+        raise PlatformError(f"{path} does not declare ProductVersion")
+    return version
+
+
+def _rosetta_translated() -> bool:
+    try:
+        completed = subprocess.run(["sysctl", "-n", "sysctl.proc_translated"],
+                                   capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.returncode == 0 and completed.stdout.strip() == "1"
+
+
+def detect_macos_architecture(machine: str | None = None, *,
+                              translated=_rosetta_translated) -> str:
+    """The Mac's architecture as this process sees it.
+
+    An x86_64 python3 on Apple silicon runs under Rosetta and would pick
+    Intel binaries; refuse it with the fix instead of installing the wrong
+    ones.
+    """
+
+    raw = machine if machine is not None else os.uname().machine
+    if raw.strip().lower() == "x86_64" and translated():
+        raise PlatformError(
+            "python3 runs under Rosetta (x86_64) on an Apple silicon Mac; run the "
+            "installer with an arm64 python3, such as Homebrew's "
+            "/opt/homebrew/bin/python3")
+    return normalize_architecture(raw)
+
+
+def detect_platform(os_release_path: Path | None = None, *, sysname: str | None = None,
+                    system_version_path: Path | None = None) -> Platform:
+    system = sysname if sysname is not None else os.uname().sysname
+    if system == "Darwin":
+        return Platform(MACOS, detect_macos_release(system_version_path),
+                        detect_macos_architecture())
     path = os_release_path or Path("/etc/os-release")
     try:
         text = path.read_text(encoding="utf-8")
@@ -151,10 +230,24 @@ def detect_platform(os_release_path: Path | None = None) -> Platform:
 
 
 def require_supported_platform(platform: Platform) -> None:
+    if platform.is_macos:
+        if not macos_release_supported(platform.release):
+            raise PlatformError(
+                f"unsupported macOS release {platform.release!r}; "
+                f"macOS {MACOS_MIN_MAJOR} or later is required"
+            )
+        if platform.architecture not in SUPPORTED_MACOS_ARCHITECTURES:
+            seen = "Intel (x86_64)" if platform.architecture == "amd64" \
+                else repr(platform.architecture)
+            raise PlatformError(
+                f"unsupported Mac architecture {seen}; "
+                "this installer supports Apple silicon (arm64) Macs only"
+            )
+        return
     if platform.distribution != "ubuntu":
         raise PlatformError(
             f"unsupported distribution {platform.distribution!r}; "
-            "this installer targets Ubuntu only"
+            "this installer targets Ubuntu and macOS only"
         )
     if platform.release not in SUPPORTED_RELEASES:
         raise PlatformError(

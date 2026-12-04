@@ -28,6 +28,10 @@
         "reason": "test code and fixtures: they run only against disposable HOME/XDG roots and temp copies of the tree (their ~/.dotfiles is the test's own), are never installed or executed as configuration, and fixtures imitate foreign or legacy trees on purpose; the audit's own self-tests quote sample references"
       },
       {
+        "pattern": ".github/",
+        "reason": "CI workflows: they run only on throwaway GitHub runners, where ~/.dotfiles is a link to that run's own checkout, and are never installed or executed as configuration"
+      },
+      {
         "pattern": "*.md",
         "reason": "prose (README, docs/, per-directory notes); documentation may name ~/.dotfiles freely and is never executed"
       },
@@ -808,6 +812,20 @@
       "purpose": "prefix+S session chooser executed through the link"
     },
     {
+      "file": "tmux/tmux.conf",
+      "line": "set -s copy-command '$HOME/.dotfiles/bin/pbcopy'",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "copy-mode yank target: bin/pbcopy through the link"
+    },
+    {
+      "file": "tmux/tmux.conf",
+      "line": "source-file ~/.dotfiles/vendor/linux-terminal-copy-mode/tmux/copy-mode.conf",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "iTerm2-style copy mode bindings from the vendored linux-terminal-copy-mode"
+    },
+    {
       "file": "vim/vimrc",
       "line": "\" Prevent scanning the entire home directory, move to DOTFILES.",
       "kind": "identifier",
@@ -1131,7 +1149,7 @@
     },
     {
       "file": "install",
-      "line": "dest=\"$(readlink -e -- \"${HOME}/.dotfiles\")\" || dest=\"\"",
+      "line": "dest=\"$(realpath_e \"${HOME}/.dotfiles\")\" || dest=\"\"",
       "kind": "link",
       "classification": "runtime-link",
       "purpose": "the ~/.dotfiles checkout, compared with the clone ./install runs from (read-only)"

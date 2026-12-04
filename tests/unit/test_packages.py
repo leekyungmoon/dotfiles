@@ -19,6 +19,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -103,6 +104,9 @@ class FakeRunner:
         self.pynvim_before: str | None = None  # version an existing venv already has
         self.npm_env: dict | None = None
         self.requirements: str | None = None
+        self.brew_installed: dict[str, str] = {}
+        self.brew_install_rc = 0
+        self.brew_broken: set[str] = set()  # "installed" but never listed
 
     def which(self, name):
         if name in self.which_map:
@@ -202,6 +206,18 @@ class FakeRunner:
             if self.pynvim_before:
                 return self.ok(argv, self.pynvim_before.encode() + b"\n")
             return self.ok(argv, rc=1)
+        if Path(head).name == "brew" and argv[1:4] == ["list", "--formula", "--versions"]:
+            names = argv[4:]
+            lines = [f"{n} {self.brew_installed[n]}" for n in names if n in self.brew_installed]
+            return self.ok(argv, "".join(f"{line}\n" for line in lines).encode(),
+                           0 if len(lines) == len(names) else 1)
+        if Path(head).name == "brew" and argv[1:3] == ["install", "--formula"]:
+            if self.brew_install_rc:
+                return self.ok(argv, rc=self.brew_install_rc, err=b"Error: fixture brew failure")
+            for name in argv[3:]:
+                if name not in self.brew_broken:
+                    self.brew_installed[name] = "9.9"
+            return self.ok(argv)
         if head.startswith(self.sandbox) and os.path.isfile(head):
             return subprocess.run(argv, capture_output=True, env=env, timeout=timeout, check=False)
         raise AssertionError(f"unexpected command {argv}")
@@ -229,8 +245,8 @@ class Fixture:
     def _build(self):
         node = {}
         tools: dict = {}
-        for arch, tag in (("amd64", "x64"), ("arm64", "arm64")):
-            top = f"node-v24.21.0-linux-{tag}"
+        for arch, top in (("amd64", "node-v24.21.0-linux-x64"), ("arm64", "node-v24.21.0-linux-arm64"),
+                          ("darwin-arm64", "node-v24.21.0-darwin-arm64")):
             data = make_tar({
                 f"{top}/bin/node": script(f"echo v24.21.0; echo {arch} >&2"),
                 f"{top}/lib/node_modules/npm/bin/npm-cli.js": script("echo 11.19.0"),
@@ -256,9 +272,10 @@ class Fixture:
                        {"argv": ["{bin_dir}/npm", "--version"], "stdout": "^11\\.19\\.0$"}],
         }
         fzf = {}
-        for arch in ("amd64", "arm64"):
-            data = make_tar({"fzf": script("echo '0.74.4 (fixture)'")})
-            url = f"{BASE}/fzf/fzf-0.74.4-linux_{arch}.tar.gz"
+        for arch, name in (("amd64", "linux_amd64"), ("arm64", "linux_arm64"),
+                           ("darwin-arm64", "darwin_arm64")):
+            data = make_tar({"fzf": script(f"echo '0.74.4 (fixture {arch})'")})
+            url = f"{BASE}/fzf/fzf-0.74.4-{name}.tar.gz"
             self.files[url] = data
             fzf[arch] = {"url": url, "sha256": sha(data), "archive": "tar.gz", "strip_components": 0}
         fsums = "".join(f"{v['sha256']}  {Path(v['url']).name}\n" for v in fzf.values()).encode()
@@ -328,7 +345,8 @@ class Fixture:
         self.runtime_bin = runtime_bin
         runtime = {}
         for arch, triple, key in (("amd64", "x86_64-unknown-linux-musl", "linux-x64-musl"),
-                                  ("arm64", "aarch64-unknown-linux-musl", "linux-arm64-musl")):
+                                  ("arm64", "aarch64-unknown-linux-musl", "linux-arm64-musl"),
+                                  ("darwin-arm64", "aarch64-apple-darwin", "darwin-arm64")):
             top = f"omx-runtime-{triple}"
             data = make_tar({f"{top}/omx-runtime": runtime_bin, f"{top}/README.md": b"readme"}, "xz")
             url = f"{BASE}/omx/{top}.tar.xz"
@@ -367,6 +385,7 @@ class Fixture:
         self.files[f"{BASE}/font.tar.xz"] = font
         tools["nerd-font"] = {
             "version": "3.5.1", "group": "gui",
+            "unavailable": {"darwin": "fixture: fonts are not installed on macOS"},
             "artifacts": {"any": {"url": f"{BASE}/font.tar.xz", "sha256": sha(font), "archive": "tar.xz"}},
             "integrity": {"checksum_source": {"type": "github-release-asset-digest"}},
             "install": {"method": "extract", "post": ["fc-cache", "-f", "{prefix}"]},
@@ -414,6 +433,8 @@ class Fixture:
             "system_steps": [{"id": "locale-en-us-utf8", "check": ["locale", "-a"],
                               "present_if_output_matches": "^en_US\\.utf8$",
                               "command": ["locale-gen", "en_US.UTF-8"]}],
+            "homebrew": {"groups": {"shell-core": [{"name": "tmux"}, {"name": "gnupg"}]},
+                         "not_on_macos": {"gui": "fixture: GNOME only"}},
         }
         self.write_manifests()
 
@@ -432,6 +453,11 @@ class Fixture:
     def run(self, arch="amd64", **kw):
         kw.setdefault("fetch", self.fetch)
         return pk.run_packages_phase(self.target, Platform("ubuntu", "24.04", arch), self.runner,
+                                     manifest_dir=self.manifests, log=lambda m: None, **kw)
+
+    def run_mac(self, **kw):
+        kw.setdefault("fetch", self.fetch)
+        return pk.run_packages_phase(self.target, Platform("macos", "26.5.2", "arm64"), self.runner,
                                      manifest_dir=self.manifests, log=lambda m: None, **kw)
 
 
@@ -941,6 +967,168 @@ class ExtractTests(unittest.TestCase):
         archive = self.tmp / "raw.tar.gz"
         archive.write_bytes(buf.getvalue())
         pk.safe_extract(archive, self.tmp / "out", kind="tar.gz", strip=0)
+
+ALL_TOOLS = ["node", "fzf", "neovim", "claude-code", "oh-my-codex", "nerd-font"]
+
+
+class MacOSTests(unittest.TestCase):
+    """macOS: Homebrew instead of apt, darwin-arm64 builds only."""
+
+    def setUp(self):
+        self.fx = Fixture(self)
+        self.runner = self.fx.runner
+
+    def brew_only(self, **kw):
+        return self.fx.run_mac(only=["shell-core"], exclude=ALL_TOOLS, **kw)
+
+    def test_missing_formulae_come_from_brew_without_sudo_or_apt(self):
+        self.runner.brew_installed = {"tmux": "3.6a"}
+        result = self.brew_only()
+        self.assertEqual(result["status"], "PASS", result["reasons"])
+        brew = result["details"]["homebrew"]
+        self.assertEqual(brew["missing"], ["gnupg"])
+        self.assertEqual(brew["versions"], {"tmux": "3.6a", "gnupg": "9.9"})
+        self.assertIs(brew["transactional"], False)
+        self.assertIn(["/usr/bin/brew", "install", "--formula", "gnupg"], self.runner.names())
+        self.assertNotIn("apt", result["details"])
+        for argv in self.runner.names():
+            self.assertNotIn(argv[0], ("sudo", "apt-get", "dpkg-query", "locale"), argv)
+
+    def test_nothing_missing_installs_nothing(self):
+        self.runner.brew_installed = {"tmux": "3.6a", "gnupg": "2.4.8"}
+        result = self.brew_only()
+        self.assertEqual(result["status"], "PASS", result["reasons"])
+        self.assertFalse(self.runner.ran("install", "--formula"))
+
+    def test_missing_homebrew_fails_with_its_install_command(self):
+        self.runner.which_map["brew"] = None
+        with unittest.mock.patch.object(pk, "HOMEBREW_PREFIXES", ()):
+            result = self.brew_only()
+        self.assertEqual(result["status"], "FAIL")
+        reason = " ".join(result["reasons"])
+        self.assertIn("Homebrew is not installed", reason)
+        self.assertIn("Homebrew/install/HEAD/install.sh", reason)
+
+    def test_brew_in_the_default_prefix_is_found_off_path(self):
+        self.runner.which_map["brew"] = None
+        prefix = self.fx.root / "homebrew"
+        (prefix / "bin").mkdir(parents=True)
+        brew = prefix / "bin" / "brew"
+        brew.write_bytes(script("exit 0"))
+        brew.chmod(0o755)
+        with unittest.mock.patch.object(pk, "HOMEBREW_PREFIXES", (str(prefix),)):
+            self.assertEqual(pk.find_brew(self.runner), str(brew))
+
+    def test_dry_run_only_plans(self):
+        result = self.brew_only(dry_run=True)
+        brew = result["details"]["homebrew"]
+        self.assertEqual(brew["status"], "SKIPPED")
+        self.assertEqual(brew["plan"], ["brew install --formula tmux gnupg"])
+        self.assertFalse(self.runner.ran("install", "--formula"))
+
+    def test_brew_failure_and_a_formula_still_missing_fail(self):
+        self.runner.brew_install_rc = 1
+        result = self.brew_only()
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIn("brew install failed", " ".join(result["reasons"]))
+        self.runner.brew_install_rc = 0
+        self.runner.brew_broken = {"gnupg"}
+        result = self.brew_only()
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIn("still not installed after install: gnupg", " ".join(result["reasons"]))
+
+    def test_gnome_group_and_its_font_drop_out_of_a_default_run(self):
+        result = self.fx.run_mac(exclude=["node", "fzf", "neovim", "claude-code", "oh-my-codex"])
+        self.assertEqual(result["status"], "PASS", result["reasons"])
+        self.assertEqual(result["details"]["groups"], ["shell-core"])
+        self.assertEqual(set(result["details"]["not_on_macos"]), {"gui", "nerd-font"})
+        self.assertNotIn("nerd-font", result["details"]["tools_selected"])
+        self.assertNotIn(f"{BASE}/font.tar.xz", self.fx.fetch.calls)
+
+    def test_asking_for_what_macos_lacks_says_why(self):
+        for name, needle in (("gui", "'gui' has no macOS packages: fixture: GNOME only"),
+                             ("nerd-font", "nerd-font is not available on macOS: fixture")):
+            with self.subTest(name=name):
+                result = self.fx.run_mac(only=[name])
+                self.assertEqual(result["status"], "FAIL")
+                self.assertIn(needle, " ".join(result["reasons"]))
+
+    def test_mac_installs_darwin_builds_and_never_linux_ones(self):
+        self.runner.brew_installed = {"tmux": "3.6a", "gnupg": "2.4.8"}
+        result = self.fx.run_mac(only=["node", "fzf"])
+        self.assertEqual(result["status"], "PASS", result["reasons"])
+        calls = self.fx.fetch.calls
+        self.assertIn(f"{BASE}/node/node-v24.21.0-darwin-arm64.tar.xz", calls)
+        self.assertIn(f"{BASE}/fzf/fzf-0.74.4-darwin_arm64.tar.gz", calls)
+        self.assertFalse([c for c in calls if "linux" in c], calls)
+        self.assertTrue((self.fx.bin_dir / "node").is_symlink())
+
+    def test_tool_without_a_darwin_build_fails_clearly(self):
+        result = self.fx.run_mac(only=["neovim"])
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIn("no artifact for architecture 'darwin-arm64'",
+                      result["details"]["tools"]["neovim"]["reason"])
+        self.assertNotIn(f"{BASE}/nvim.tar.gz", self.fx.fetch.calls)
+
+    def test_omx_runtime_lands_under_the_darwin_cache_key(self):
+        result = self.fx.run_mac(only=["oh-my-codex"])
+        self.assertEqual(result["status"], "PASS", result["reasons"])
+        runtime = (self.fx.target.cache_home
+                   / "oh-my-codex/native/0.21.6/darwin-arm64/omx-runtime/omx-runtime")
+        self.assertTrue(runtime.is_file())
+        self.assertFalse([c for c in self.fx.fetch.calls if "linux-musl" in c])
+
+    def test_linux_selection_is_left_alone(self):
+        packages, tools = pk.load_manifests()
+        groups, selected = pk._select(packages, tools, pk.DEFAULT_GROUPS, None)
+        self.assertEqual(pk._for_platform(Platform("ubuntu", "24.04", "amd64"), packages, tools,
+                                          groups, selected, None),
+                         (groups, selected, {}))
+
+
+class RealManifestMacOSTests(unittest.TestCase):
+    def setUp(self):
+        self.packages, self.tools = pk.load_manifests()
+
+    def test_every_tool_has_a_mac_build_or_says_why_not(self):
+        for tool_id, spec in self.tools["tools"].items():
+            with self.subTest(tool=tool_id):
+                arts = spec["artifacts"]
+                unavailable = (spec.get("unavailable") or {}).get("darwin")
+                self.assertTrue("darwin-arm64" in arts or "any" in arts or unavailable)
+                if "darwin-arm64" in arts:
+                    url = arts["darwin-arm64"]["url"]
+                    self.assertRegex(url, r"darwin|macos|apple")
+                    self.assertNotIn("linux", url)
+                    self.assertRegex(arts["darwin-arm64"]["sha256"], r"^[0-9a-f]{64}$")
+                    self.assertIn("darwin-arm64", spec.get("verification", {}))
+        native = self.tools["tools"]["oh-my-codex"]["native_runtime"]["artifacts"]["darwin-arm64"]
+        self.assertEqual(native["platform_key"], "darwin-arm64")
+        self.assertRegex(native["binary_sha256"], r"^[0-9a-f]{64}$")
+
+    def test_homebrew_profile_covers_every_group(self):
+        group_ids = [g["id"] for g in self.packages["groups"]]
+        brew = self.packages["homebrew"]
+        self.assertLessEqual(set(brew["groups"]), set(group_ids))
+        for group in group_ids:
+            with self.subTest(group=group):
+                self.assertTrue(group in brew["groups"] or group in brew["not_on_macos"])
+        for formula in (f for g in brew["groups"].values() for f in g):
+            self.assertRegex(formula["name"], r"^[a-z0-9][a-z0-9@.+-]*$")
+            self.assertTrue(formula["reason"])
+        # gpgv checks the Node.js and Claude Code signatures; macOS has none.
+        self.assertIn("gnupg", pk.brew_formulae(self.packages, ["shell-core"]))
+
+    def test_default_mac_run_selects_every_cli_and_skips_the_font(self):
+        groups, selected = pk._select(self.packages, self.tools, pk.DEFAULT_GROUPS, None)
+        groups, selected, dropped = pk._for_platform(Platform("macos", "26.5.2", "arm64"),
+                                                     self.packages, self.tools, groups,
+                                                     selected, None)
+        self.assertEqual(groups, ["shell-core"])
+        self.assertEqual(set(dropped), {"gui", "nerd-font"})
+        self.assertLessEqual({"node", "neovim", "fzf", "codex", "claude-code", "copilot-cli",
+                              "oh-my-codex"}, set(selected))
+
 
 class NoVenvTests(unittest.TestCase):
     """By user decision the installer never creates a Python virtualenv."""

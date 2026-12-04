@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: unit tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      # Several tests start real zsh and tmux processes; the Ubuntu runner
+      # image has neither.
+      - name: zsh and tmux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zsh tmux
+      - name: Unit tests
+        run: python3 -B -m unittest discover -s tests/unit
+      - name: etc/install integration tests
+        if: runner.os == 'Linux'
+        run: python3 -B -m unittest tests.integration.test_etc_install
+
+  macos-install:
+    # The real installer on a real Mac: install, then repair twice. The
+    # runner is a throwaway VM, so its own home is the throwaway HOME.
+    name: install and repair on macOS
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DOTFILES_EXEC_SHELL: "0"
+      FLAGS: --no-shell-change --claude-code --codex --copilot-cli --no-copilot
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - name: Platform
+        run: sw_vers && uname -m && command -v brew python3 && python3 --version
+      - name: Put the checkout at ~/.dotfiles
+        run: ln -s "$GITHUB_WORKSPACE" "$HOME/.dotfiles"
+      - name: Install
+        run: ~/.dotfiles/install $FLAGS
+      - name: Repair
+        run: python3 ~/.dotfiles/install.py repair $FLAGS
+      - name: Repair again changes nothing
+        run: |
+          python3 ~/.dotfiles/install.py repair $FLAGS
+          python3 - <<'EOF'
+          import json, os, sys
+
+          path = os.path.expanduser("~/.local/state/personal-dotfiles/status.json")
+          status = json.load(open(path, encoding="utf-8"))
+          phases = {p["phase"]: p for p in status["phases"]}
+          for name, phase in phases.items():
+              print(f"{name:<14} {phase['status']}  {'; '.join(phase.get('reasons') or [])}")
+          problems = []
+          if status["overall"] == "FAIL":
+              problems.append("a phase failed")
+          packages = phases["packages"]["details"]
+          downloaded = [t for t, r in packages["tools"].items() if r.get("downloaded")]
+          if downloaded:
+              problems.append(f"tools downloaded again: {downloaded}")
+          if packages["homebrew"].get("missing"):
+              problems.append(f"formulae missing again: {packages['homebrew']['missing']}")
+          result = phases["transaction"]["details"]["result"]
+          if result["changed"] or result["retired"]:
+              problems.append(f"links changed again: {result['changed'] + result['retired']}")
+          for name in ("gui", "tmux-autosave"):
+              if phases[name]["status"] != "SKIPPED":
+                  problems.append(f"{name} is {phases[name]['status']}, expected SKIPPED")
+          if problems:
+              sys.exit("second repair was not a no-op: " + "; ".join(problems))
+          print("second repair changed nothing")
+          EOF
+      - name: The pinned tools run
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          node --version && npm --version && nvim --version | head -1 && fzf --version
+          codex --version && claude --version && COPILOT_OFFLINE=true copilot --version
+          omx --version
+          zsh -i -c 'echo zsh ok'

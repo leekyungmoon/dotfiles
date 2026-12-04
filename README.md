@@ -1,7 +1,10 @@
 
 # Dotfiles
 
-🏠 Personal dotfiles for Ubuntu (Linux) systems.
+🏠 Personal dotfiles for Ubuntu (Linux) and macOS systems.
+
+Supported: Ubuntu 22.04, 24.04 and 26.04 on amd64/arm64, and macOS 15 or later
+on Apple silicon (arm64). Intel Macs are not supported.
 
 
 ## Installation
@@ -31,6 +34,35 @@ $ git clone --recursive https://github.com/leekyungmoon/dotfiles.git ~/.dotfiles
 
 The installation script will clone the repository into `~/.dotfiles` and create symbolic links (e.g., `~/.vimrc`) for you.
 Existing files are backed up and replaced; `python3 ~/.dotfiles/install.py restore --baseline` brings them back.
+
+<details>
+<summary>
+🍎 On macOS (Click to expand)
+</summary>
+
+<p>
+
+Before the one-liner, install the Xcode Command Line Tools (for git) and [Homebrew](https://brew.sh):
+
+```bash
+xcode-select --install
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+```
+
+Then open a new terminal and run the one-liner. It stops and prints these commands if either is missing.
+On a Mac the installer:
+
+- installs `tmux`, `ripgrep`, `fd`, `tree` and `gnupg` with `brew install`, plus python 3.10+ when the system's is older;
+- downloads the same pinned versions of node, neovim, fzf, Codex, Claude Code, Copilot CLI and oh-my-codex as on Ubuntu,
+  as their macOS (arm64) builds, each checked against its published SHA-256;
+- skips everything GNOME (settings, GNOME Terminal, input-remapper, Chrome) and the JetBrains Mono Nerd Font;
+  install the font with `brew install --cask font-jetbrains-mono-nerd-font`.
+
+Starting tmux at login, restoring it, and saving it every minute are not set up on macOS yet
+([#6](https://github.com/leekyungmoon/dotfiles/issues/6)). Until then, save with <kbd>prefix</kbd> <kbd>Ctrl</kbd>+<kbd>s</kbd>.
+
+</p>
+</details>
 
 ### Neovim with GitHub Copilot
 

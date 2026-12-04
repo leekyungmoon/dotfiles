@@ -1,19 +1,20 @@
 {
   "schema": 1,
-  "description": "Pinned tool artifacts for the personal-dotfiles bootstrap on Ubuntu 22.04/24.04/26.04 x amd64/arm64. Every download is checked against the recorded sha256 (or sha512 for npm) before anything is extracted, and a mismatch fails the install. Versions change only by editing this file.",
+  "description": "Pinned tool artifacts for the personal-dotfiles bootstrap on Ubuntu 22.04/24.04/26.04 x amd64/arm64 and macOS on Apple silicon (darwin-arm64). Every download is checked against the recorded sha256 (or sha512 for npm) before anything is extracted, and a mismatch fails the install. Versions change only by editing this file.",
   "keys": {
     "placeholders": "{home}, {data_home}, {cache_home}, {codex_home} come from installer/platform.Target and $CODEX_HOME (default {home}/.codex). {prefix_root} and {bin_dir} are the top-level values below. {version} is the entry's version, {target} the selected artifact's target, {prefix} the entry's resolved prefix, {download} the verified local download, {keyring} a private keyring built from the pinned signer key. Nothing here is a host path.",
     "prefix_root": "Installer-owned root. Each tool lives in its own versioned directory beneath it, so an upgrade is a new directory plus a link switch.",
     "bin_dir": "Installer-owned directory of symlinks into the tool prefixes. The shell configuration adds it to PATH explicitly.",
-    "tools.<id>.artifacts": "Keyed by dpkg architecture (amd64, arm64). url is the exact download, sha256 the expected digest, archive the format, strip_components how many leading directories to drop on extraction.",
+    "tools.<id>.artifacts": "Keyed by dpkg architecture (amd64, arm64) on Linux and darwin-arm64 on macOS; any is platform-independent. url is the exact download, sha256 the expected digest, archive the format, strip_components how many leading directories to drop on extraction.",
     "tools.<id>.integrity": "Where the recorded digests came from and what, if anything, authenticates that source. checksum_source.type is one of: signed-checksum-file, signed-manifest, checksum-file, github-release-asset-digest, npm-registry-integrity.",
     "tools.<id>.install": "method is one of: extract (unpack into prefix), vendor-self-install (run the verified binary's own install subcommand), npm-ci-lockfile (write install.project and install.lockfile into the prefix, copy the verified tarball to install.tarball, then 'npm ci --ignore-scripts'; the lockfile pins every package of the closure with registry sha512 integrity, and no lifecycle script runs).",
     "tools.<id>.links": "Link name in bin_dir -> path relative to the prefix.",
     "tools.<id>.verify": "argv to run after installation, and a regular expression its stdout must match. Runs with a clean HOME in tests; must not need authentication or network.",
-    "tools.<id>.verification": "What was actually checked on 2026-09-28 and where. arm64 artifacts were never executed on this amd64 host.",
+    "tools.<id>.verification": "What was actually checked on 2026-09-28 and where. arm64 artifacts were never executed on this amd64 host. darwin-arm64 entries record what was checked on 2026-12-04 from this Linux host.",
     "home_links": "bin_dir link names that must also resolve outside zsh (systemd, GUI launchers, non-login shells). The packages phase returns them as symlink requests for {home}/.local/bin -> {bin_dir}/<name>; the dotfiles transaction owns those links.",
     "tools.<id>.group": "packages.json group the tool belongs to; default shell-core.",
-    "tools.<id>.native_runtime": "A native helper that the package's postinstall would download. The installer fetches the pinned archive, checks archive and binary sha256, and publishes the binary where the package looks for it."
+    "tools.<id>.native_runtime": "A native helper that the package's postinstall would download. The installer fetches the pinned archive, checks archive and binary sha256, and publishes the binary where the package looks for it.",
+    "tools.<id>.unavailable": "Platforms the tool is not installed on (darwin), each with why and what to use instead. A default run skips the tool there; asking for it by name is an error."
   },
   "prefix_root": "{data_home}/personal-dotfiles/tools",
   "bin_dir": "{data_home}/personal-dotfiles/bin",
@@ -46,6 +47,12 @@
         "arm64": {
           "url": "https://nodejs.org/dist/v24.21.0/node-v24.21.0-linux-arm64.tar.xz",
           "sha256": "6ad1325edbdb5649c379b75a237147a666c95d4f9ae8d340fef2d1575d289ad2",
+          "archive": "tar.xz",
+          "strip_components": 1
+        },
+        "darwin-arm64": {
+          "url": "https://nodejs.org/dist/v24.21.0/node-v24.21.0-darwin-arm64.tar.xz",
+          "sha256": "6239d4cf92d864487ec8cd3615038f7b67e7f58b77b21cd2f09ea9fbd68065fe",
           "archive": "tar.xz",
           "strip_components": 1
         }
@@ -104,7 +111,8 @@
       ],
       "verification": {
         "amd64": "PASS: downloaded, sha256 matched SHASUMS256.txt, SHASUMS256.txt.sig verified with gpgv against the pinned key, node --version = v24.21.0 and bundled npm 11.19.0 ran on an amd64 host.",
-        "arm64": "Checksum entry present in the signed SHASUMS256.txt; URL answered HTTP 200. Execution UNVERIFIED."
+        "arm64": "Checksum entry present in the signed SHASUMS256.txt; URL answered HTTP 200. Execution UNVERIFIED.",
+        "darwin-arm64": "2026-12-04: sha256 matched the entry in the signed SHASUMS256.txt; the archive has the Linux layout under node-v24.21.0-darwin-arm64/. Execution UNVERIFIED until a macOS run."
       }
     },
     "neovim": {
@@ -124,6 +132,12 @@
         "arm64": {
           "url": "https://github.com/neovim/neovim/releases/download/v0.12.5/nvim-linux-arm64.tar.gz",
           "sha256": "1aa5ca085249580ae0f91eb14f27ec0919773ff2d99a163d03f3d6c21ac29725",
+          "archive": "tar.gz",
+          "strip_components": 1
+        },
+        "darwin-arm64": {
+          "url": "https://github.com/neovim/neovim/releases/download/v0.12.5/nvim-macos-arm64.tar.gz",
+          "sha256": "65fb000099e47ca1b762584c484cc833f40e30851a0ec450d4174e16317c1f9b",
           "archive": "tar.gz",
           "strip_components": 1
         }
@@ -169,7 +183,8 @@
       ],
       "verification": {
         "amd64": "PASS: downloaded, sha256 matched the recorded asset digest, nvim --version = v0.12.5 and a headless run with a temporary HOME reported has('nvim-0.12') = 1.",
-        "arm64": "Asset digest recorded from the GitHub release API; URL answered HTTP 200. Execution UNVERIFIED."
+        "arm64": "Asset digest recorded from the GitHub release API; URL answered HTTP 200. Execution UNVERIFIED.",
+        "darwin-arm64": "2026-12-04: sha256 matched the GitHub release asset digest; the archive holds nvim-macos-arm64/bin/nvim. Execution UNVERIFIED until a macOS run."
       }
     },
     "fzf": {
@@ -189,6 +204,12 @@
         "arm64": {
           "url": "https://github.com/junegunn/fzf/releases/download/v0.74.4/fzf-0.74.4-linux_arm64.tar.gz",
           "sha256": "5d673b849f494f0d64ec471d8640b153ca8849e3846a31da17abdcfce8df6b46",
+          "archive": "tar.gz",
+          "strip_components": 0
+        },
+        "darwin-arm64": {
+          "url": "https://github.com/junegunn/fzf/releases/download/v0.74.4/fzf-0.74.4-darwin_arm64.tar.gz",
+          "sha256": "4f6a113bfc0c7959e0005c78d566a51afc4fcefc956f43735c62a9deb19e92ae",
           "archive": "tar.gz",
           "strip_components": 0
         }
@@ -233,7 +254,8 @@
       ],
       "verification": {
         "amd64": "PASS: downloaded, sha256 matched the checksum file, fzf --version = 0.74.4, fzf --zsh produced integration code, --accept-nth and --raw were accepted. On a tmux 3.2a server fzf --tmux failed (display-popup usage error); on tmux 3.4 the options were accepted but no popup was rendered because no client was attached (UNVERIFIED rendering).",
-        "arm64": "Checksum entry present in the checksum file; URL answered HTTP 200. Execution UNVERIFIED."
+        "arm64": "Checksum entry present in the checksum file; URL answered HTTP 200. Execution UNVERIFIED.",
+        "darwin-arm64": "2026-12-04: sha256 matched the checksum file; the archive holds the fzf binary at its root. Execution UNVERIFIED until a macOS run."
       }
     },
     "codex": {
@@ -257,6 +279,13 @@
           "archive": "tar.gz",
           "strip_components": 0,
           "target": "aarch64-unknown-linux-musl"
+        },
+        "darwin-arm64": {
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.157.1/codex-package-aarch64-apple-darwin.tar.gz",
+          "sha256": "6cda538d19c2f4d9dce965369aa22011afa9dce8c7a73c234b66eb3611ea4aab",
+          "archive": "tar.gz",
+          "strip_components": 0,
+          "target": "aarch64-apple-darwin"
         }
       },
       "integrity": {
@@ -299,7 +328,8 @@
       ],
       "verification": {
         "amd64": "PASS: downloaded, sha256 matched codex-package_SHA256SUMS, codex --version = codex-cli 0.157.1 with an empty temporary HOME and CODEX_HOME (it warned that CODEX_HOME did not exist, and wrote nothing else).",
-        "arm64": "Checksum entry present in codex-package_SHA256SUMS; URL answered HTTP 200. Execution UNVERIFIED."
+        "arm64": "Checksum entry present in codex-package_SHA256SUMS; URL answered HTTP 200. Execution UNVERIFIED.",
+        "darwin-arm64": "2026-12-04: sha256 matched codex-package_SHA256SUMS; the archive has the package layout with bin/codex. Execution UNVERIFIED until a macOS run."
       }
     },
     "copilot-cli": {
@@ -319,6 +349,12 @@
         "arm64": {
           "url": "https://github.com/github/copilot-cli/releases/download/v1.0.106/copilot-linux-arm64.tar.gz",
           "sha256": "1591b72a0e01c286ab3e3aba98f6a204b6895cf6f994d14e3769831c8d37e72c",
+          "archive": "tar.gz",
+          "strip_components": 0
+        },
+        "darwin-arm64": {
+          "url": "https://github.com/github/copilot-cli/releases/download/v1.0.106/copilot-darwin-arm64.tar.gz",
+          "sha256": "ed8f7895f1721fb129d08b5139d140a01af5df716c319698fd79f8fb7f9e19a1",
           "archive": "tar.gz",
           "strip_components": 0
         }
@@ -351,7 +387,8 @@
       ],
       "verification": {
         "amd64": "PASS: official archive SHA-256 matched the release asset digest; the archive contains one root-level executable. With a temporary HOME, COPILOT_OFFLINE=true copilot --version reported GitHub Copilot CLI 1.0.106. No system Node.js is required by this standalone binary; maximum required GLIBC symbol is 2.28.",
-        "arm64": "Official release asset URL and digest recorded. Execution UNVERIFIED."
+        "arm64": "Official release asset URL and digest recorded. Execution UNVERIFIED.",
+        "darwin-arm64": "2026-12-04: sha256 matched the GitHub release asset digest; the archive holds one root-level copilot executable. Execution UNVERIFIED until a macOS run."
       }
     },
     "claude-code": {
@@ -373,6 +410,13 @@
           "size": 230482160,
           "archive": "none",
           "platform": "linux-arm64"
+        },
+        "darwin-arm64": {
+          "url": "https://downloads.claude.ai/claude-code-releases/2.1.274/darwin-arm64/claude",
+          "sha256": "3509913f9d1576316c8845b88837f8fd3bbbcf26625833ac82cfb6b8985da94a",
+          "size": 214149552,
+          "archive": "none",
+          "platform": "darwin-arm64"
         }
       },
       "integrity": {
@@ -434,7 +478,8 @@
       ],
       "verification": {
         "amd64": "PASS: manifest.json.sig verified with gpgv against key 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE (fingerprint matches the setup documentation), binary sha256 matched the manifest, claude --version = 2.1.274, and 'claude install 2.1.274' in a temporary HOME created only the vendor_layout paths and left sentinel .zshrc, .bashrc and .profile byte-identical.",
-        "arm64": "Checksum present in the signed manifest; URL answered HTTP 200 with the manifest's size. Execution UNVERIFIED."
+        "arm64": "Checksum present in the signed manifest; URL answered HTTP 200 with the manifest's size. Execution UNVERIFIED.",
+        "darwin-arm64": "2026-12-04: checksum and size recorded from platforms.darwin-arm64 of the signed manifest.json. Execution UNVERIFIED until a macOS run."
       }
     },
     "oh-my-codex": {
@@ -2346,6 +2391,15 @@
             "member": "omx-runtime-aarch64-unknown-linux-musl/omx-runtime",
             "binary_sha256": "6a00c44f462e1ca65190129f028a180d5b5a46563bc3b1b3c02dbeda5cdeb76c",
             "platform_key": "linux-arm64-musl"
+          },
+          "darwin-arm64": {
+            "url": "https://github.com/Yeachan-Heo/oh-my-codex/releases/download/v0.21.6/omx-runtime-aarch64-apple-darwin.tar.xz",
+            "sha256": "55a427d1a76d64f2d05f5de5902a20a0de632b8b6376fa95e05d05f8e5590722",
+            "size": 382692,
+            "archive": "tar.xz",
+            "member": "omx-runtime-aarch64-apple-darwin/omx-runtime",
+            "binary_sha256": "dd51a218f60b6ec2c7fb751c79f21a933e83b04282a40c6809c325f2a2f191d2",
+            "platform_key": "darwin-arm64"
           }
         },
         "cache_path": "{cache_home}/oh-my-codex/native/{version}/{platform_key}/omx-runtime/omx-runtime",
@@ -2361,7 +2415,8 @@
         ],
         "verification": {
           "amd64": "PASS: archive sha256 matched the pinned value and the release manifest, the extracted binary (static-pie) ran 'schema' with an empty HOME.",
-          "arm64": "Archive downloaded and matched the release manifest; binary sha256 recorded from the extracted member. Execution UNVERIFIED."
+          "arm64": "Archive downloaded and matched the release manifest; binary sha256 recorded from the extracted member. Execution UNVERIFIED.",
+          "darwin-arm64": "2026-12-04: archive sha256 matched the release manifest; binary sha256 recorded from the extracted Mach-O arm64 member. OMX looks for it under the darwin-arm64 cache key (process.platform-process.arch). Execution UNVERIFIED until a macOS run."
         }
       }
     },
@@ -2408,6 +2463,9 @@
       ],
       "verification": {
         "any": "Archive downloaded and sha256 matched SHA-256.txt; it contains 96 TTF files plus OFL.txt and README.md. Font installation and rendering in GNOME Terminal UNVERIFIED."
+      },
+      "unavailable": {
+        "darwin": "It installs into ~/.local/share/fonts and is verified with fontconfig, which macOS does not use. On a Mac install the font with 'brew install --cask font-jetbrains-mono-nerd-font' and pick it in the terminal profile."
       }
     }
   }

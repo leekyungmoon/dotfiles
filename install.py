@@ -353,9 +353,27 @@ def packages_phase(ctx: Context, *, disabled: bool, dry_run: bool,
         return PhaseResult("packages", FAIL, [f"{type(exc).__name__}: {exc}"])
 
 
+MACOS_GUI_REASON = "GNOME settings do not apply on macOS"
+# macOS has no counterpart yet for the systemd user units that start tmux at
+# login, restore the last snapshot and save every minute (launchd agents are
+# planned separately); the summary says so instead of implying they run.
+MACOS_TMUX_REASON = ("not set up on macOS yet: tmux does not start or restore at login, "
+                     "and the workspace is not saved every minute")
+
+
+def on_macos(ctx: Context) -> bool:
+    """Whether this runs on a Mac; ``status`` and ``restore`` detect no platform."""
+
+    if ctx.platform is not None:
+        return bool(getattr(ctx.platform, "is_macos", False))
+    return os.uname().sysname == "Darwin"
+
+
 def gui_phase(ctx: Context, *, disabled: bool, autostart: bool = False) -> PhaseResult:
     if disabled:
         return PhaseResult("gui", SKIPPED, ["--no-gui"])
+    if on_macos(ctx):
+        return PhaseResult("gui", SKIPPED, [MACOS_GUI_REASON])
     apply = load_seam("gui", "apply_or_defer")
     if apply is None:
         return PhaseResult("gui", SKIPPED, ["gui-phase-not-available"])
@@ -476,7 +494,9 @@ def preflight_phase(ctx: Context) -> PhaseResult:
     if sys.version_info < MIN_PYTHON:
         reasons.append("python 3.10+ is required")
     if ctx.runner.which("git") is None:
-        reasons.append("git is not installed (run etc/install, or: sudo apt-get "
+        reasons.append("git is not installed (install the Xcode Command Line Tools: "
+                       "xcode-select --install)" if on_macos(ctx) else
+                       "git is not installed (run etc/install, or: sudo apt-get "
                        "install -y git)")
     if not ctx.target.home.is_dir():
         reasons.append(f"home {ctx.target.home} does not exist")
@@ -712,10 +732,11 @@ def _apply_entries(ctx: Context, desired: list, *, resolved: list, skipped: list
                        + " (use -f to overwrite)")
     if skipped:
         details["skipped_ids"] = skipped
-        reasons.append("systemd-user entries skipped: no systemd user manager")
+        why = ("Linux only" if on_macos(ctx) else "no systemd user manager")
+        reasons.append(f"systemd-user entries skipped: {why}")
         for entry in resolved:
             if entry.id in skipped:
-                ui.log_target(entry.dest, ui.GRAY("skipped (no systemd user manager)"))
+                ui.log_target(entry.dest, ui.GRAY(f"skipped ({why})"))
     return PhaseResult("transaction", PASS, reasons, details), bool(systemd_ok)
 
 
@@ -957,7 +978,9 @@ def run_pipeline(ctx: Context, command: str, opts: Options) -> int:
 
     ui.section("Creating symbolic links")
     try:
-        extra, warnings = extra_desired_entries(ctx, packages_result, no_gui=opts.no_gui)
+        # The GNOME autostart entry has no meaning on a Mac.
+        extra, warnings = extra_desired_entries(ctx, packages_result,
+                                                no_gui=opts.no_gui or on_macos(ctx))
     except Exception as exc:
         _report(results, PhaseResult("transaction", FAIL,
                                      [f"extra entries: {type(exc).__name__}: {exc}"]))
@@ -1000,6 +1023,11 @@ def run_pipeline(ctx: Context, command: str, opts: Options) -> int:
             ctx.target, ctx.runner, ctx.env, prompt=ctx.prompt,
             interactive=ctx.interactive, skip=opts.skip_vimplug,
             plugins_ready=post.details.get("vim_plugins") == "updated"))
+
+    if on_macos(ctx):
+        _report(results, PhaseResult("tmux-autosave", SKIPPED, [MACOS_TMUX_REASON]))
+        _report(results, gui_phase(ctx, disabled=opts.no_gui))
+        return finish(ctx, command, results, closing=True)
 
     ui.section("GNOME settings")
     _report(results, gui_phase(ctx, disabled=opts.no_gui))
@@ -1119,7 +1147,7 @@ def cmd_restore(ctx: Context, args) -> int:
     # presets to their pre-install values; they are not files, so the file
     # transaction above cannot. Restoring a single id or run stays file-only.
     gui_status = None
-    if which == "baseline" and not args.ids:
+    if which == "baseline" and not args.ids and not on_macos(ctx):
         restore_gui = load_seam("gui", "restore_gui")
         if restore_gui is not None:
             try:
@@ -1208,7 +1236,8 @@ def tool_links_phase(ctx: Context, packages_result: PhaseResult, *,
     try:
         # The gui autostart entry is kept only when it is already managed.
         autostart_id = _gui_autostart_id()
-        gui_managed = autostart_id is not None and autostart_id in managed
+        gui_managed = (autostart_id is not None and autostart_id in managed
+                       and not on_macos(ctx))
         extra, warnings = extra_desired_entries(ctx, packages_result,
                                                 no_gui=not gui_managed,
                                                 packages_complete=False)
