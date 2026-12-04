@@ -808,6 +808,20 @@
       "purpose": "prefix+S session chooser executed through the link"
     },
     {
+      "file": "tmux/tmux.conf",
+      "line": "set -s copy-command '$HOME/.dotfiles/bin/pbcopy'",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "copy-mode yank target: bin/pbcopy through the link"
+    },
+    {
+      "file": "tmux/tmux.conf",
+      "line": "source-file ~/.dotfiles/vendor/linux-terminal-copy-mode/tmux/copy-mode.conf",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "iTerm2-style copy mode bindings from the vendored linux-terminal-copy-mode"
+    },
+    {
       "file": "vim/vimrc",
       "line": "\" Prevent scanning the entire home directory, move to DOTFILES.",
       "kind": "identifier",
