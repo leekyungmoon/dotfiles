@@ -28,6 +28,10 @@
         "reason": "test code and fixtures: they run only against disposable HOME/XDG roots and temp copies of the tree (their ~/.dotfiles is the test's own), are never installed or executed as configuration, and fixtures imitate foreign or legacy trees on purpose; the audit's own self-tests quote sample references"
       },
       {
+        "pattern": ".github/",
+        "reason": "CI workflows: they run only on throwaway GitHub runners, where ~/.dotfiles is a link to that run's own checkout, and are never installed or executed as configuration"
+      },
+      {
         "pattern": "*.md",
         "reason": "prose (README, docs/, per-directory notes); documentation may name ~/.dotfiles freely and is never executed"
       },
