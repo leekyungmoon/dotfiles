@@ -184,7 +184,7 @@ class CopilotCliTests(unittest.TestCase):
         package_manifest, tools = packages.load_manifests()
         spec = tools["tools"]["copilot-cli"]
         self.assertEqual(spec["install"]["method"], "extract")
-        self.assertEqual(set(spec["artifacts"]), {"amd64", "arm64"})
+        self.assertEqual(set(spec["artifacts"]), {"amd64", "arm64", "darwin-arm64"})
         self.assertIn("copilot", tools["home_links"])
         self.assertIn("COPILOT_OFFLINE=true", spec["verify"][0]["argv"])
         for artifact in spec["artifacts"].values():

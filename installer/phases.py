@@ -1828,6 +1828,13 @@ def completion_lines(results: list[PhaseResult]) -> list[str]:
     post = by_phase.get("post-install")
     if post is not None and "systemd-user-manager-unavailable" in post.reasons:
         follow.append("User services (tmux) start at the next graphical login.")
+    autosave = by_phase.get("tmux-autosave")
+    if autosave is not None and autosave.status == SKIPPED:
+        follow.append("macOS: tmux does not start at login or save every minute yet; "
+                      "save the workspace with prefix + Ctrl-s until then.")
+    if packages is not None:
+        for name, why in (packages.details.get("tools_not_on_macos") or {}).items():
+            follow.append(f"Not installed on macOS: {name}. {why}")
     gui = by_phase.get("gui")
     if gui is not None and gui.status == PENDING_GUI:
         # 22.04's input-remapper 1.4 can never express the tab chord, so

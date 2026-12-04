@@ -1145,7 +1145,7 @@
     },
     {
       "file": "install",
-      "line": "dest=\"$(readlink -e -- \"${HOME}/.dotfiles\")\" || dest=\"\"",
+      "line": "dest=\"$(realpath_e \"${HOME}/.dotfiles\")\" || dest=\"\"",
       "kind": "link",
       "classification": "runtime-link",
       "purpose": "the ~/.dotfiles checkout, compared with the clone ./install runs from (read-only)"

@@ -493,6 +493,92 @@ class LoginShellGateTests(TempHome):
         self.assertIn("smoke-failed", status["login-shell"]["reasons"][0])
 
 
+MAC = Platform("macos", "26.5.2", "arm64")
+
+
+class MacOSPipelineTests(TempHome):
+    """macOS: no GNOME, no systemd units, and a summary that says so."""
+
+    def mac_ctx(self, runner=None) -> install.Context:
+        ctx = self.ctx(runner)
+        ctx.platform = MAC
+        return ctx
+
+    def test_gui_phase_is_skipped_without_touching_gnome(self):
+        with mock.patch.object(install, "load_seam",
+                               side_effect=AssertionError("gui seam loaded")):
+            result = install.gui_phase(self.mac_ctx(), disabled=False)
+        self.assertEqual((result.status, result.reasons),
+                         ("SKIPPED", [install.MACOS_GUI_REASON]))
+
+    def test_apple_silicon_mac_passes_the_gate_and_intel_is_refused(self):
+        gate = MainGateTests("test_status_on_empty_home")
+        gate.home, gate._tmp, gate.target = self.home, self._tmp, self.target
+        rc, out, err = gate.run_main(["--dry-run", "--no-packages", "--allow-any-location"],
+                                     here=Path(self._tmp.name), detect=lambda: MAC)
+        self.assertNotIn("error:", err)
+        self.assertIn("macos 26.5.2 (arm64)", out)
+        rc, _, err = gate.run_main([], runner=ScriptedRunner(),
+                                   detect=lambda: Platform("macos", "26.5.2", "amd64"))
+        self.assertEqual(rc, 2)
+        self.assertIn("Apple silicon", err)
+
+    def test_missing_git_points_at_the_command_line_tools(self):
+        with redirect_stdout(io.StringIO()):
+            result = install.preflight_phase(self.mac_ctx(ScriptedRunner()))
+        self.assertIn("xcode-select --install", " ".join(result.reasons))
+
+    def test_pipeline_reports_tmux_at_login_and_gnome_as_not_set_up(self):
+        ctx = self.mac_ctx()
+        ctx.current_shell = "/bin/zsh"
+        passed = lambda name: PhaseResult(name, "PASS")  # noqa: E731
+        packages = PhaseResult("packages", "PASS", [], {
+            "tools_selected": ["node"],
+            "tools_not_on_macos": {"nerd-font": "brew install --cask font-jetbrains-mono-nerd-font"}})
+        seen = {}
+
+        def extra(ctx, packages_result, *, no_gui):
+            seen["no_gui"] = no_gui
+            return [], []
+
+        out = io.StringIO()
+        with mock.patch.object(install, "preflight_phase", return_value=passed("preflight")), \
+                mock.patch.object(install, "packages_phase", return_value=packages), \
+                mock.patch.object(install, "extra_desired_entries", side_effect=extra), \
+                mock.patch.object(install, "transaction_phase",
+                                  return_value=(passed("transaction"), False)), \
+                mock.patch.object(phases, "post_install_phase",
+                                  return_value=passed("post-install")), \
+                mock.patch.object(phases, "smoke_phase", return_value=passed("smoke")), \
+                mock.patch.object(phases, "git_identity_phase",
+                                  return_value=passed("git-identity")), \
+                mock.patch.object(phases, "auth_phase", create=True,
+                                  return_value=PhaseResult("auth", "SKIPPED")), \
+                mock.patch.object(install, "load_seam",
+                                  side_effect=AssertionError("gui seam loaded")), \
+                redirect_stdout(out):
+            rc = install.run_pipeline(ctx, "install", install.Options())
+        self.assertEqual(rc, 0)
+        self.assertIs(seen["no_gui"], True)
+        status = {p["phase"]: p for p in phases.read_status(self.target)["phases"]}
+        self.assertEqual(status["tmux-autosave"]["status"], "SKIPPED")
+        self.assertEqual(status["tmux-autosave"]["reasons"], [install.MACOS_TMUX_REASON])
+        self.assertEqual(status["gui"]["reasons"], [install.MACOS_GUI_REASON])
+        text = out.getvalue()
+        self.assertNotIn("GNOME settings\n", text.replace("\x1b", ""))
+        self.assertIn("tmux does not start at login", text)
+        self.assertIn("Not installed on macOS: nerd-font", text)
+
+    def test_baseline_restore_leaves_gnome_alone_on_a_mac(self):
+        ctx = self.mac_ctx()
+        args = install.parse_args(["restore", "--baseline"])
+        with mock.patch("installer.transaction.restore", return_value={"restored": []}), \
+                mock.patch.object(install, "load_seam",
+                                  side_effect=AssertionError("gui seam loaded")), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(install.cmd_restore(ctx, args), 0)
+
+
 class GenerationTests(TempHome):
     """{state}/personal-dotfiles/generation: "<generation>\\n", 0600, atomic,
     from the checkout's content, written at the end of the post actions."""

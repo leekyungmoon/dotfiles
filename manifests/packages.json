@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "description": "Ubuntu apt package profile for the personal-dotfiles bootstrap. Every package is installed with --no-install-recommends. Tools that apt ships too old (fzf, neovim, nodejs) come from manifests/tools.json instead and must not be installed from apt.",
+  "description": "Ubuntu apt package profile for the personal-dotfiles bootstrap, plus the macOS Homebrew profile under homebrew. Every package is installed with --no-install-recommends. Tools that apt ships too old (fzf, neovim, nodejs) come from manifests/tools.json instead and must not be installed from apt.",
   "keys": {
     "targets": "Supported Ubuntu release -> codename. Architectures are the dpkg names; installer/platform.py maps x86_64/aarch64 onto them.",
     "apt_policy": "How every apt install in this profile is invoked. install_recommends=false is mandatory, see reason.",
@@ -11,6 +11,7 @@
     "system_steps": "Root-owned configuration beyond package installation, each guarded by a check so reruns are no-ops.",
     "not_from_apt": "Packages that exist in the Ubuntu archive but must not be installed from it, and why.",
     "release_notes": "Per-release differences that change behaviour, including known degraded features.",
+    "homebrew": "macOS profile: the same groups as Homebrew formulae, installed with brew install (no sudo). not_on_macos says why a group has no macOS counterpart.",
     "evidence": "Where and how this profile was last checked."
   },
   "targets": {
@@ -244,6 +245,36 @@
     "python3-wheel, python3-setuptools-whl (26.04)": "python3-pip Depends",
     "fonts-liberation, NSS, ALSA, libgbm1, libvulkan1, wget, xdg-utils": "google-chrome-stable Depends",
     "mesa-libgallium, libllvm20 (24.04) or libllvm21 (26.04)": "libgbm1 for google-chrome-stable. A GPU driver runtime library, not a compiler toolchain."
+  },
+  "homebrew": {
+    "description": "macOS (Apple silicon) profile. Missing formulae are installed with 'brew install --formula'; Homebrew itself is a prerequisite that etc/install checks for and never installs. zsh, git (Xcode Command Line Tools), curl and the TLS roots ship with macOS, and etc/install provides python3 3.10+ from Homebrew when the system one is older. The pinned tools come from manifests/tools.json, never from Homebrew.",
+    "groups": {
+      "shell-core": [
+        {
+          "name": "tmux",
+          "reason": "tmux/tmux.conf, bin/tmux-attach, bin/tmux-smart-paste. macOS ships no tmux."
+        },
+        {
+          "name": "ripgrep",
+          "reason": "zsh/zsh.d/envs.zsh FZF_CTRL_T_COMMAND, bin/rg.fzf, neovim fzf-lua grep."
+        },
+        {
+          "name": "fd",
+          "reason": "tmux prefix-@ file picker calls fd. Homebrew installs it as fd, so no shim is needed."
+        },
+        {
+          "name": "tree",
+          "reason": "fzf Alt-C preview in zsh/zsh.d/envs.zsh."
+        },
+        {
+          "name": "gnupg",
+          "reason": "gpgv checks the detached signatures of Node.js SHASUMS256.txt and the Claude Code manifest. macOS ships no gpgv."
+        }
+      ]
+    },
+    "not_on_macos": {
+      "gui": "GNOME settings, GNOME Terminal, input-remapper and Chrome's apt repository have no macOS counterpart; macOS keeps its own terminal and keyboard settings."
+    }
   },
   "release_notes": {
     "22.04": {

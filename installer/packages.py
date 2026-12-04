@@ -1,10 +1,15 @@
-"""Packages phase: apt profile and pinned tool artifacts.
+"""Packages phase: apt (or Homebrew) profile and pinned tool artifacts.
 
 apt work is a *system* phase: it goes through sudo, is not recorded by the
 dotfiles transaction and is not rolled back by ``restore``. Before any package
 is installed, the exact install is simulated with ``apt-get --simulate`` and
 the whole resolved closure is checked against the manifest's forbidden
 patterns; a match aborts before any package changes.
+
+On macOS the same groups come from Homebrew instead (``homebrew`` in
+packages.json): the missing formulae are installed with ``brew install``,
+without sudo, and are not recorded or rolled back either. Homebrew itself is
+never installed here; without it the phase fails with the command to run.
 
 Tool artifacts from ``manifests/tools.json`` are downloaded to a private
 temporary directory, verified (digest, checksum file, and signature where the
@@ -62,8 +67,15 @@ NPM_TIMEOUT = 1200.0
 VENDOR_INSTALL_TIMEOUT = 900.0
 PIP_TIMEOUT = 900.0
 
+BREW_INSTALL_TIMEOUT = 3600.0
+
 DEFAULT_GROUPS = ("shell-core", "gui")
 SYSTEM_PATH = "/usr/bin:/bin"
+
+# Homebrew's documented installer and its default Apple silicon prefix.
+HOMEBREW_INSTALL_COMMAND = ('/bin/bash -c "$(curl -fsSL '
+                            'https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"')
+HOMEBREW_PREFIXES = ("/opt/homebrew",)
 
 FetchFn = Callable[..., object]
 
@@ -439,6 +451,88 @@ def apt_step(ctx: _Ctx, manifest: dict, groups: list[str]) -> dict:
     return info
 
 
+# --- Homebrew (macOS) ----------------------------------------------------------
+
+def find_brew(runner) -> str | None:
+    """``brew`` on PATH, else the one in Homebrew's default prefix."""
+
+    found = runner.which("brew")
+    if found:
+        return found
+    for prefix in HOMEBREW_PREFIXES:
+        candidate = Path(prefix) / "bin" / "brew"
+        if os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def brew_formulae(manifest: dict, groups: Iterable[str]) -> list[str]:
+    profile = manifest["homebrew"]["groups"]
+    wanted: list[str] = []
+    for group in groups:
+        for formula in profile.get(group, []):
+            if formula["name"] not in wanted:
+                wanted.append(formula["name"])
+    return wanted
+
+
+def brew_installed(ctx: _Ctx, brew: str, names: Iterable[str]) -> dict[str, str]:
+    """Installed formulae among ``names`` and their versions."""
+
+    names = list(names)
+    if not names:
+        return {}
+    # Exits 1 when any of them is missing; the listed ones are still printed.
+    completed = _run(ctx, [brew, "list", "--formula", "--versions", *names],
+                     timeout=QUERY_TIMEOUT, read_only=True)
+    installed: dict[str, str] = {}
+    for line in _out(completed).splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in names:
+            installed[parts[0]] = " ".join(parts[1:])
+    return installed
+
+
+def brew_step(ctx: _Ctx, manifest: dict, groups: list[str]) -> dict:
+    """Return {"status", "reasons", ...details} for the Homebrew part."""
+
+    wanted = brew_formulae(manifest, groups)
+    info: dict = {
+        "transactional": False,
+        "note": "Homebrew formulae; not recorded by the dotfiles transaction and not "
+                "undone by restore.",
+        "groups": groups,
+        "requested": wanted,
+    }
+    brew = find_brew(ctx.runner)
+    if brew is None:
+        info.update(status=FAIL, reasons=[
+            f"homebrew: Homebrew is not installed; install it with {HOMEBREW_INSTALL_COMMAND} "
+            "then rerun in a new terminal"])
+        return info
+    info["brew"] = brew
+    installed = brew_installed(ctx, brew, wanted)
+    missing = [name for name in wanted if name not in installed]
+    info["already_installed"] = {name: installed[name] for name in wanted if name in installed}
+    info["missing"] = missing
+    if ctx.dry_run:
+        info["plan"] = [" ".join(["brew", "install", "--formula", *missing])] if missing else []
+        info.update(status=SKIPPED, reasons=["dry-run: plan only"])
+        return info
+    if missing:
+        ctx.log(f"packages: brew install {' '.join(missing)}")
+        done = _run(ctx, [brew, "install", "--formula", *missing], timeout=BREW_INSTALL_TIMEOUT,
+                    env=dict(os.environ, HOMEBREW_NO_ENV_HINTS="1"))
+        if done.returncode != 0:
+            raise PackagesError(f"brew install failed: {_err_tail(done)}")
+    versions = brew_installed(ctx, brew, wanted)
+    info["versions"] = versions
+    still = [name for name in wanted if name not in versions]
+    reasons = [f"homebrew: still not installed after install: {', '.join(still)}"] if still else []
+    info.update(status=FAIL if reasons else PASS, reasons=reasons)
+    return info
+
+
 def _closure_reason(hits: list[str], removals: list[str]) -> str:
     parts = []
     if hits:
@@ -641,11 +735,17 @@ def _verify_commands(ctx: _Ctx, spec: dict, mapping: dict[str, str], *, substitu
     return outputs
 
 
-def _select_artifact(spec: dict, architecture: str) -> dict:
+def _artifact_key(platform) -> str:
+    """``amd64``/``arm64`` on Linux, ``darwin-arm64`` on a Mac."""
+
+    return getattr(platform, "artifact_key", None) or platform.architecture
+
+
+def _select_artifact(spec: dict, key: str) -> dict:
     artifacts = spec["artifacts"]
-    artifact = artifacts.get(architecture) or artifacts.get("any")
+    artifact = artifacts.get(key) or artifacts.get("any")
     if artifact is None:
-        raise PackagesError(f"no artifact for architecture {architecture!r}")
+        raise PackagesError(f"no artifact for architecture {key!r}")
     return artifact
 
 
@@ -658,7 +758,7 @@ def _mapping(ctx: _Ctx, spec: dict, artifact: dict) -> dict[str, str]:
 
 
 def install_extract(ctx: _Ctx, tool_id: str, spec: dict) -> dict:
-    artifact = _select_artifact(spec, ctx.platform.architecture)
+    artifact = _select_artifact(spec, _artifact_key(ctx.platform))
     mapping = _mapping(ctx, spec, artifact)
     prefix = Path(mapping["prefix"])
     links = {name: prefix / rel for name, rel in spec.get("links", {}).items()}
@@ -806,9 +906,9 @@ def install_native_runtime(ctx: _Ctx, tool_id: str, spec: dict, mapping: dict[st
     """
 
     native = spec["native_runtime"]
-    art = native["artifacts"].get(ctx.platform.architecture)
+    art = native["artifacts"].get(_artifact_key(ctx.platform))
     if art is None:
-        raise PackagesError(f"{tool_id}: no {native['product']} artifact for {ctx.platform.architecture!r}")
+        raise PackagesError(f"{tool_id}: no {native['product']} artifact for {_artifact_key(ctx.platform)!r}")
     binary = Path(expand(native["cache_path"], dict(mapping, platform_key=art["platform_key"])))
     sidecar = binary.with_name(binary.name + ".sha256")
     digest = art["binary_sha256"].lower()
@@ -854,7 +954,7 @@ def install_native_runtime(ctx: _Ctx, tool_id: str, spec: dict, mapping: dict[st
 def install_npm(ctx: _Ctx, tool_id: str, spec: dict, tools: dict) -> dict:
     """npm ci --ignore-scripts into the versioned prefix from the embedded lock."""
 
-    artifact = _select_artifact(spec, ctx.platform.architecture)
+    artifact = _select_artifact(spec, _artifact_key(ctx.platform))
     mapping = _mapping(ctx, spec, artifact)
     install = spec["install"]
     prefix = Path(mapping["prefix"])
@@ -934,7 +1034,7 @@ def _claude_file_ok(path: Path, artifact: dict) -> bool:
 
 
 def install_claude(ctx: _Ctx, tool_id: str, spec: dict) -> dict:
-    artifact = _select_artifact(spec, ctx.platform.architecture)
+    artifact = _select_artifact(spec, _artifact_key(ctx.platform))
     mapping = _mapping(ctx, spec, artifact)
     layout = spec["vendor_layout"]
     binary = Path(expand(layout["binary"], mapping))
@@ -1055,6 +1155,50 @@ def _select(pkg_manifest: dict, tools_manifest: dict, groups: Iterable[str],
     return sel_groups, ordered
 
 
+def _for_platform(platform, pkg_manifest: dict, tools_manifest: dict, groups: list[str],
+                  tools: list[str], only: Iterable[str] | None
+                  ) -> tuple[list[str], list[str], dict[str, str]]:
+    """Narrow a selection to what this platform installs.
+
+    Linux keeps everything. On macOS the package groups are the Homebrew
+    profile's: a group it does not have (the GNOME one) and the tools in it
+    drop out of a default run, and a tool marked ``unavailable.darwin`` is
+    never installed. Naming either explicitly is an error that says why.
+    Returns ``(groups, tools, not_installed)``, the last mapping each dropped
+    group or tool to the reason.
+    """
+
+    if not getattr(platform, "is_macos", False):
+        return groups, tools, {}
+    profile = pkg_manifest.get("homebrew") or {}
+    available = profile.get("groups") or {}
+    why_not = profile.get("not_on_macos") or {}
+    requested = set(only or ())
+    dropped: dict[str, str] = {}
+    kept_groups: list[str] = []
+    for group in groups:
+        if group in available:
+            kept_groups.append(group)
+            continue
+        why = why_not.get(group, "it is not in the Homebrew profile")
+        if group in requested:
+            raise PackagesError(f"{group!r} has no macOS packages: {why}")
+        dropped[group] = why
+    kept_tools: list[str] = []
+    for tool_id in tools:
+        spec = tools_manifest["tools"][tool_id]
+        why = (spec.get("unavailable") or {}).get("darwin")
+        if why is None and tool_id not in requested and spec.get("group", "shell-core") not in available:
+            why = f"its group {spec.get('group')!r} is not installed on macOS"
+        if why is None:
+            kept_tools.append(tool_id)
+        elif tool_id in requested:
+            raise PackagesError(f"{tool_id} is not available on macOS: {why}")
+        else:
+            dropped[tool_id] = why
+    return kept_groups, kept_tools, dropped
+
+
 def _default_log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
@@ -1091,14 +1235,29 @@ def run_packages_phase(
     try:
         pkg_manifest, tools_manifest = load_manifests(manifest_dir)
         sel_groups, sel_tools = _select(pkg_manifest, tools_manifest, groups, only, exclude)
+        sel_groups, sel_tools, not_installed = _for_platform(
+            platform, pkg_manifest, tools_manifest, sel_groups, sel_tools, only)
     except (OSError, ValueError, KeyError, PackagesError) as exc:
         return {"phase": PHASE, "status": FAIL, "reasons": [f"manifests: {exc}"], "details": details}
     ctx = _Ctx(target, platform, runner, fetch or downloads.fetch, dry_run, tools_manifest, log)
     details.update(groups=sel_groups, tools_selected=sel_tools, bin_dir=str(ctx.bin_dir))
+    if not_installed:
+        details["not_on_macos"] = not_installed
+        details["tools_not_on_macos"] = {name: why for name, why in not_installed.items()
+                                         if name in tools_manifest["tools"]}
     statuses: list[str] = []
 
-    # 1. apt (system, non-transactional)
-    if sel_groups:
+    # 1. apt or Homebrew (system, non-transactional)
+    if sel_groups and getattr(platform, "is_macos", False):
+        try:
+            brew = brew_step(ctx, pkg_manifest, sel_groups)
+        except (PackagesError, OSError) as exc:
+            brew = {"status": FAIL, "reasons": [f"homebrew: {exc}"], "transactional": False}
+        details["homebrew"] = brew
+        statuses.append(brew["status"])
+        reasons.extend(brew.get("reasons", []) if brew["status"] == FAIL else
+                       [r for r in brew.get("reasons", []) if r != "dry-run: plan only"])
+    elif sel_groups:
         try:
             apt = apt_step(ctx, pkg_manifest, sel_groups)
         except (PackagesError, DownloadError, VerificationError, OSError) as exc:
@@ -1159,6 +1318,14 @@ def run_packages_phase(
 
 
 def _print_plan(log, details: dict) -> None:
+    brew = details.get("homebrew", {})
+    if brew:
+        log(f"packages (dry-run): Homebrew missing {len(brew.get('missing', []))}: "
+            f"{' '.join(brew.get('missing', [])) or '-'}")
+        for step in brew.get("plan", []):
+            log(f"packages (dry-run): {step}")
+    for name, why in details.get("not_on_macos", {}).items():
+        log(f"packages (dry-run): {name}: not installed on macOS ({why})")
     apt = details.get("apt", {})
     if apt:
         closure = apt.get("closure")
@@ -1183,6 +1350,7 @@ def _save_state(target, status: str, details: dict) -> None:
         summary = {
             "status": status,
             "apt_versions": details.get("apt", {}).get("versions", {}),
+            "homebrew_versions": details.get("homebrew", {}).get("versions", {}),
             "tools": {k: {"status": v.get("status"), "version": v.get("version"),
                           "prefix": v.get("prefix")} for k, v in details.get("tools", {}).items()},
             "python3_host_prog": details.get("python", {}).get("python3_host_prog"),
