@@ -907,6 +907,10 @@ NON_INTERACTIVE_ARGVS = (
     ["zsh", "-i", "--", "x"])
 
 
+LINUX_ONLY = unittest.skipUnless(sys.platform.startswith("linux"),
+                                 "reads /proc, which macOS lacks (porting process inspection is issue #5)")
+
+
 class ConvergeUnitTests(TempHome):
     """The pieces of converge_running_tmux that need no tmux server."""
 
@@ -1024,6 +1028,7 @@ class ConvergeUnitTests(TempHome):
             time.sleep(0.01)
         self.fail(f"{pid} never became {comm}")
 
+    @LINUX_ONLY
     def test_shell_hooked(self):
         path = self.hook_file()
         self.assertEqual(path, self.target.state_root / "shell-hook")
@@ -1060,6 +1065,7 @@ class ConvergeUnitTests(TempHome):
         with mock.patch.object(phases.os, "listdir", side_effect=PermissionError("no")):
             self.assertIsNone(phases.shell_hooked(os.getpid(), self.hook_file()))
 
+    @LINUX_ONLY
     def test_shell_restart_check_without_a_terminal(self):
         def shell(script):
             return subprocess.Popen(["/bin/sh", "-c", script], start_new_session=True,
@@ -1096,6 +1102,7 @@ class ConvergeUnitTests(TempHome):
         with mock.patch.object(phases.os, "readlink", return_value="/usr/bin/zsh (deleted)"):
             self.assertEqual(phases._exe_name(1), "zsh")
 
+    @LINUX_ONLY
     def test_pane_check_uses_what_tmux_knows(self):
         fields = ["%1", str(os.getpid()), "0", "0", "0", "30", "/dev/pts/0", "zsh",
                   "1", "0", "s"]

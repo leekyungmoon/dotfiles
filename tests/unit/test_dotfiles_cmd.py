@@ -62,7 +62,9 @@ TOOLS = {"schema": 1, "tools": {"node": {}, "neovim": {}, "fzf": {}}}
 class DotfilesCmdCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="pdf-cmd-")
-        root = Path(self._tmp.name)
+        # Resolved: macOS keeps temporary files under /var, a link to
+        # /private/var, and bin/dotfiles reports physical paths.
+        root = Path(self._tmp.name).resolve()
         self.root = root
         self.home = root / "home"
         self.home.mkdir()
@@ -567,6 +569,11 @@ INVOCATIONS = [
 ]
 
 
+LINUX_ONLY = unittest.skipUnless(sys.platform.startswith("linux"),
+                                 "reads /proc, which macOS lacks (porting process inspection is issue #5)")
+
+
+@LINUX_ONLY
 class RefreshTerminalTests(unittest.TestCase):
     """_refresh_terminal(): exec the login shell only for an interactive,
     unhooked zsh/bash parent in the foreground of this terminal."""

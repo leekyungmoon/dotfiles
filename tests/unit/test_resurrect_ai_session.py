@@ -188,6 +188,10 @@ class IdentityTests(unittest.TestCase):
             )
 
 
+LINUX_ONLY = unittest.skipUnless(sys.platform.startswith("linux"),
+                                 "reads /proc, which macOS lacks (porting process inspection is issue #5)")
+
+
 class RewriteTests(unittest.TestCase):
     def setUp(self):
         self.panes = {("work", "2", "5"): 123}
@@ -234,6 +238,7 @@ class RewriteTests(unittest.TestCase):
                     pane_line("vim", f":vim {bad}"), [["vim", bad]]
                 ).endswith("\t:\n"))
 
+    @LINUX_ONLY
     def test_child_commands_reads_direct_children_only(self):
         import os
         import subprocess
