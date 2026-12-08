@@ -124,6 +124,13 @@
       "source": "config/ghostty"
     },
     {
+      "id": "copymode-config",
+      "dest": "{config}/copymode/config",
+      "kind": "symlink",
+      "source": "config/copymode/config",
+      "description": "the file alone: the copymode relay looks for ~/.config/copymode/disabled beside it"
+    },
+    {
       "id": "terminator",
       "dest": "{config}/terminator",
       "kind": "symlink",

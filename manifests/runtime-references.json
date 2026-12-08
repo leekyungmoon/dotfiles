@@ -5,6 +5,7 @@
     "checkout": "~/.dotfiles (the git checkout itself; installer-owned source, read-only at runtime)",
     "tmux_plugin_root": "${XDG_DATA_HOME:-$HOME/.local/share}/tmux/plugins/ (TPM at tmux/plugins/tpm)",
     "tmux_resurrect_dir": "${XDG_DATA_HOME:-$HOME/.local/share}/tmux/resurrect",
+    "copy_mode": "${XDG_DATA_HOME:-$HOME/.local/share}/linux-terminal-copy-mode (the tmux, shell and WezTerm files of github.com/leekyungmoon/linux-terminal-copy-mode, put there by that repository's install.sh), its git checkout at the commit in manifests/copy-mode.json in ${XDG_DATA_HOME:-$HOME/.local/share}/linux-terminal-copy-mode.src, and the relay ~/.local/bin/copymode (built with cargo; absent on macOS and where cargo is missing)",
     "vim_plugin_root": "${XDG_DATA_HOME:-$HOME/.local/share}/vim/plugged ($VIMPLUG; lazy.nvim and vim-plug)",
     "lazy_lockfile": "${XDG_DATA_HOME:-$HOME/.local/share}/vim/lazy-lock.json",
     "antidote_home": "${XDG_DATA_HOME:-$HOME/.local/share}/antidote",
@@ -158,6 +159,13 @@
       "classification": "pending-owner-change",
       "purpose": "reads fzf-git.sh from the old in-checkout antidote root; switch to \"${ANTIDOTE_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/antidote}/junegunn/fzf-git.sh/fzf-git.sh\"",
       "owner": "bin/git-fixup owner (shell lane)"
+    },
+    {
+      "file": "config/copymode/config",
+      "line": "copy-command = $HOME/.dotfiles/bin/pbcopy",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "copy command of the copymode relay: the clipboard helper, executed through the link"
     },
     {
       "file": "config/kitty/kitty.conf",
@@ -819,13 +827,6 @@
       "purpose": "copy-mode yank target: bin/pbcopy through the link"
     },
     {
-      "file": "tmux/tmux.conf",
-      "line": "source-file ~/.dotfiles/vendor/linux-terminal-copy-mode/tmux/copy-mode.conf",
-      "kind": "link",
-      "classification": "runtime-link",
-      "purpose": "iTerm2-style copy mode bindings from the vendored linux-terminal-copy-mode"
-    },
-    {
       "file": "vim/vimrc",
       "line": "\" Prevent scanning the entire home directory, move to DOTFILES.",
       "kind": "identifier",
@@ -1243,6 +1244,53 @@
           ]
         }
       ]
+    },
+    {
+      "id": "copy-mode-install",
+      "entrypoint": "install.py post action (installer/phases.py install_copy_mode) of every install, repair and update",
+      "before": "git submodule vendor/linux-terminal-copy-mode inside the checkout; tmux.conf sourced ~/.dotfiles/vendor/linux-terminal-copy-mode/tmux/copy-mode.conf",
+      "after": "no submodule. A git checkout of the commit in manifests/copy-mode.json is kept in ${XDG_DATA_HOME:-$HOME/.local/share}/linux-terminal-copy-mode.src (one it replaces is moved to the state backups); its install.sh, run with --no-shell --no-tmux, writes ${XDG_DATA_HOME:-$HOME/.local/share}/linux-terminal-copy-mode and, where cargo exists and not on macOS, ~/.local/bin/copymode. zsh/zshenv, bashrc, tmux/tmux.conf and config/wezterm/wezterm.lua read the installed files from there and do nothing while they are missing",
+      "status": "redirected",
+      "evidence": "tests/unit/test_copy_mode_install.py and tests/integration/test_install_flow.py: a temporary home gets the pinned commit, the upstream installer is not asked to edit start-up files, and the checkout stays clean",
+      "checks": [
+        {
+          "file": "tmux/tmux.conf",
+          "require": [
+            "source-file -q \"\\$COPY_MODE_DATA/linux-terminal-copy-mode/tmux/copy-mode\\.conf\""
+          ],
+          "forbid": [
+            "vendor/linux-terminal-copy-mode"
+          ]
+        },
+        {
+          "file": "zsh/zshenv",
+          "require": [
+            "linux-terminal-copy-mode/shell/copymode\\.zsh"
+          ],
+          "forbid": [
+            "vendor/linux-terminal-copy-mode"
+          ]
+        },
+        {
+          "file": "bashrc",
+          "require": [
+            "shell/copymode\\.bash"
+          ]
+        },
+        {
+          "file": "installer/phases.py",
+          "require": [
+            "\"--no-shell\", \"--no-tmux\""
+          ]
+        }
+      ]
+    },
+    {
+      "id": "copymode-relay",
+      "entrypoint": "~/.local/bin/copymode, the relay zsh/zshenv and bashrc put around an interactive shell in a plain terminal (not inside tmux, not over SSH)",
+      "before": "none (new)",
+      "after": "reads ${XDG_CONFIG_HOME:-~/.config}/copymode/config and never writes it; ~/.config/copymode/disabled, the file a user creates to turn the relay off, is beside it, outside the checkout; a failure of the relay's screen model is appended to ${XDG_STATE_HOME:-~/.local/state}/copymode/failures.log",
+      "status": "outside-checkout"
     },
     {
       "id": "antidote-bundle-clones",

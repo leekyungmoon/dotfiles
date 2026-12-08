@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -251,6 +252,116 @@ def install_tmux_plugins(target, runner, repo_root: Path, run_id: str) -> tuple[
             shutil.rmtree(tmp, ignore_errors=True)
             return FAIL, [f"tmux-plugin-{name}: {exc}"], details
     return PASS, [], details
+
+
+# --- copy mode ---------------------------------------------------------------
+
+COPY_MODE_NAME = "linux-terminal-copy-mode"
+
+
+def load_copy_mode(repo_root: Path) -> dict | None:
+    path = repo_root / "manifests" / "copy-mode.json"
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        raise ValueError("copy-mode.json: unsupported schema")
+    if not isinstance(data.get("url"), str) or not data["url"]:
+        raise ValueError("copy-mode.json: no url")
+    if not isinstance(data.get("commit"), str) or not SHA_RE.match(data["commit"]):
+        raise ValueError("copy-mode.json: commit must be a full sha")
+    return data
+
+
+def _cargo(target, runner) -> str | None:
+    found = runner.which("cargo")
+    if found:
+        return found
+    local = target.home / ".cargo" / "bin" / "cargo"
+    return str(local) if local.is_file() else None
+
+
+def install_copy_mode(target, runner, repo_root: Path, run_id: str,
+                      env: dict[str, str] | None = None,
+                      system: str | None = None) -> tuple[str, list[str], dict]:
+    """Install linux-terminal-copy-mode at the commit in manifests/copy-mode.json.
+
+    That repository is its own installer. A checkout is kept in
+    ``<data>/linux-terminal-copy-mode.src``; its ``install.sh`` puts the relay
+    in ``~/.local/bin/copymode`` and the tmux, shell and WezTerm files in
+    ``<data>/linux-terminal-copy-mode``. It runs with ``--no-shell --no-tmux``:
+    zsh/zshenv, bashrc and tmux/tmux.conf of this repository source those
+    files themselves, and do nothing while they are missing.
+
+    The relay is built with cargo. Without cargo only the files are
+    installed (the tmux keys work, plain terminals have no copy mode) and
+    the result says so; on macOS the relay is not wanted, iTerm2 has copy
+    mode itself. A copy already installed from the pinned commit is left
+    as it is.
+    """
+
+    spec = load_copy_mode(repo_root)
+    if spec is None:
+        return SKIPPED, ["copy-mode-manifest-absent"], {}
+    url, commit = spec["url"], spec["commit"]
+    system = system or sys.platform
+    data = target.data_home / COPY_MODE_NAME
+    src = target.data_home / (COPY_MODE_NAME + ".src")
+    marker = data / ".installed"
+    relay = target.home / ".local" / "bin" / "copymode"
+    cargo = None if system == "darwin" else _cargo(target, runner)
+    mode = "relay" if cargo else "files"
+    reasons = ([] if cargo or system == "darwin"
+               else ["copy-mode: cargo is not installed, so the relay was not built "
+                     "(copy mode works inside tmux only); install Rust and run again"])
+    stamp = f"{commit} {mode}\n"
+    try:
+        installed = marker.read_text(encoding="utf-8")
+    except OSError:
+        installed = ""
+    if installed == stamp and (mode == "files" or os.access(relay, os.X_OK)):
+        return PASS, reasons, {"state": "at-pin", "relay": mode == "relay"}
+
+    details: dict = {"relay": mode == "relay"}
+    if src.is_symlink() or _git_head(runner, src) != commit:
+        tmp = src.with_name(f".{src.name}.{run_id}.tmp")
+        if os.path.lexists(tmp):
+            shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            src.parent.mkdir(parents=True, exist_ok=True)
+            runner.run(["git", "clone", "--quiet", "--", url, str(tmp)],
+                       timeout=GIT_TIMEOUT)
+            runner.run(["git", "-C", str(tmp), "checkout", "--quiet", "--detach",
+                        commit], timeout=60)
+            if _git_head(runner, tmp) != commit:
+                raise RuntimeError(f"checkout is not at {commit}")
+            if os.path.lexists(src):
+                backup = target.state_root / "backups" / "copy-mode" / run_id
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(backup))
+            os.replace(tmp, src)
+        except Exception as exc:
+            shutil.rmtree(tmp, ignore_errors=True)
+            return FAIL, [f"copy-mode: {exc}"], details
+
+    argv = ["sh", str(src / "install.sh"), "--no-shell", "--no-tmux"]
+    if mode == "files":
+        argv.append("--no-relay")
+    child = dict(child_env(target, None) if env is None else env)
+    if cargo:
+        cargo_dir = str(Path(cargo).parent)
+        if cargo_dir not in child.get("PATH", "").split(":"):
+            child["PATH"] = f"{cargo_dir}:{child.get('PATH', '')}"
+    completed = runner.run(argv, timeout=PLUGIN_TIMEOUT, check=False, env=child, cwd=src)
+    if completed.returncode != 0:
+        return FAIL, [f"copy-mode: install.sh failed ({completed.returncode}): "
+                      + _tail(completed.stderr)], details
+    try:
+        marker.write_text(stamp, encoding="utf-8")
+    except OSError as exc:
+        return FAIL, [f"copy-mode: {exc}"], details
+    details["state"] = "installed"
+    return PASS, reasons, details
 
 
 def _plugin_step(runner, name: str, argv_fn, env, cwd, *, skip: bool,
@@ -1148,8 +1259,8 @@ def post_install_phase(target, runner, *, repo_root: Path, run_id: str,
                        hook_path: Path | None = None) -> PhaseResult:
     """The post actions, in this order:
 
-    1. the pinned tmux plugins, the systemd user units and the zsh/nvim
-       plugin step;
+    1. the pinned tmux plugins, linux-terminal-copy-mode at its pinned
+       commit, the systemd user units and the zsh/nvim plugin step;
     2. ``record_generation()`` (install.py: compute the checkout's
        generation, write it, return ``(previous, generation)``), so every
        shell started from here on loads the final generation and every
@@ -1173,6 +1284,14 @@ def post_install_phase(target, runner, *, repo_root: Path, run_id: str,
     statuses.append(PASS if status == SKIPPED else status)
     reasons += why
     details["tmux_plugins"] = plugin_details
+
+    try:
+        status, why, copy_details = install_copy_mode(target, runner, repo_root, run_id, env)
+    except Exception as exc:  # malformed manifest or unexpected I/O
+        status, why, copy_details = FAIL, [f"copy-mode: {exc}"], {}
+    statuses.append(PASS if status == SKIPPED else status)
+    reasons += why
+    details["copy_mode"] = copy_details
 
     if not systemd_units_applied:
         details["systemd"] = "units-skipped"

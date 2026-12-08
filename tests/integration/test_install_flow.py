@@ -11,7 +11,10 @@ private git config.
 
 Nothing here touches the real home: the Target comes from a fake passwd entry
 for the temp home, git runs with ``GIT_CONFIG_GLOBAL`` pointing into the temp
-tree, and zsh, tmux, systemctl and chsh are answered by a fake runner.
+tree, and zsh, tmux, systemctl and chsh are answered by a fake runner. The
+tmux plugin and linux-terminal-copy-mode are pinned to local fixture
+repositories; the latter's ``install.sh`` is a stand-in that runs for real,
+inside the temp home.
 """
 
 from __future__ import annotations
@@ -57,6 +60,27 @@ OVERLAY_GLOBS = [
 FAKE = "/nonexistent-fake-bin"
 FLAGS = ["--no-packages", "--no-gui", "--no-shell-change"]
 
+# Stand-in for linux-terminal-copy-mode's install.sh: what the real one
+# leaves behind, without building anything.
+COPY_MODE_INSTALL_SH = """#!/bin/sh
+set -eu
+relay=yes
+for arg in "$@"; do
+  case $arg in
+    --no-relay) relay=no ;;
+  esac
+done
+data=$XDG_DATA_HOME/linux-terminal-copy-mode
+mkdir -p "$data/tmux" "$data/shell"
+echo '# fixture' > "$data/tmux/copy-mode.conf"
+echo '# fixture' > "$data/shell/copymode.zsh"
+if [ "$relay" = yes ]; then
+  mkdir -p "$HOME/.local/bin"
+  printf '#!/bin/sh\\necho fixture\\n' > "$HOME/.local/bin/copymode"
+  chmod +x "$HOME/.local/bin/copymode"
+fi
+"""
+
 
 def _git_env(root: Path) -> dict[str, str]:
     return {
@@ -88,13 +112,15 @@ def overlay_files() -> list[str]:
 
 
 class FakeRunner(Runner):
-    """Real git (isolated config); everything else recorded and answered."""
+    """Real git (isolated config) and the copy mode fixture's installer;
+    everything else recorded and answered."""
 
     def __init__(self, git_env: dict[str, str], *, systemctl: bool = True,
-                 zsh_rc: int = 0):
+                 zsh_rc: int = 0, cargo: bool = False):
         self.git_env = git_env
         self.systemctl = systemctl
         self.zsh_rc = zsh_rc
+        self.cargo = cargo
         self.calls: list[list[str]] = []
 
     def run(self, argv, *, timeout, check=True, env=None, input=None, cwd=None,
@@ -105,6 +131,9 @@ class FakeRunner(Runner):
             merged = dict(env or {})
             merged.update(self.git_env)
             return super().run(argv, timeout=timeout, check=check, env=merged,
+                               input=input, cwd=cwd, read_only=read_only)
+        if argv[0] == "sh" and argv[1].endswith("/linux-terminal-copy-mode.src/install.sh"):
+            return super().run(argv, timeout=timeout, check=check, env=env,
                                input=input, cwd=cwd, read_only=read_only)
         if argv[0] == f"{FAKE}/zsh" and argv[1:] == ["-i", "-c", "exit"]:
             return subprocess.CompletedProcess(argv, self.zsh_rc, b"",
@@ -121,6 +150,8 @@ class FakeRunner(Runner):
             return f"{FAKE}/systemctl" if self.systemctl else None
         if name in ("zsh", "tmux"):
             return f"{FAKE}/{name}"
+        if name == "cargo" and self.cargo:
+            return f"{FAKE}/cargo"
         return None
 
     def ran(self, name) -> list[list[str]]:
@@ -186,6 +217,14 @@ class InstallFlowTests(unittest.TestCase):
         _git(env, "-C", str(plugin), "commit", "--quiet", "-m", "plugin")
         cls.plugin_commit = _git(env, "-C", str(plugin), "rev-parse", "HEAD")
 
+        # Local linux-terminal-copy-mode fixture pinned by the overlay manifest.
+        copy_mode = root / "copy-mode-src"
+        _git(env, "init", "--quiet", str(copy_mode))
+        (copy_mode / "install.sh").write_text(COPY_MODE_INSTALL_SH)
+        _git(env, "-C", str(copy_mode), "add", ".")
+        _git(env, "-C", str(copy_mode), "commit", "--quiet", "-m", "copy mode")
+        cls.copy_mode_commit = _git(env, "-C", str(copy_mode), "rev-parse", "HEAD")
+
         # Mirror of committed HEAD + scratch overlay commit.
         mirror = root / "mirror.git"
         _git(env, "clone", "--bare", "--quiet", str(REPO_ROOT), str(mirror))
@@ -207,6 +246,9 @@ class InstallFlowTests(unittest.TestCase):
         plugins = {"schema": 1, "plugins": [
             {"name": "tpm", "url": str(plugin), "commit": cls.plugin_commit}]}
         (work / "manifests" / "tmux-plugins.json").write_text(json.dumps(plugins))
+        (work / "manifests" / "copy-mode.json").write_text(json.dumps({
+            "schema": 1, "name": "linux-terminal-copy-mode", "url": str(copy_mode),
+            "commit": cls.copy_mode_commit}))
         _git(env, "-C", str(work), "add", "-A")
         _git(env, "-C", str(work), "commit", "--quiet", "-m", "test overlay")
         _git(env, "-C", str(work), "push", "--quiet", "origin", f"HEAD:{branch}")
@@ -441,6 +483,23 @@ class InstallFlowTests(unittest.TestCase):
                          self.plugin_commit)
         resurrect = self.target.data_home / "tmux" / "resurrect"
         self.assertEqual(resurrect.stat().st_mode & 0o777, 0o700)
+        # linux-terminal-copy-mode at its pin, installed by its own
+        # installer. This machine has no cargo, so the files only (what the
+        # tmux configuration sources), and the result says so.
+        copy_mode = self.target.data_home / "linux-terminal-copy-mode"
+        self.assertEqual(_git(self.git_env, "-C", f"{copy_mode}.src", "rev-parse", "HEAD"),
+                         self.copy_mode_commit)
+        self.assertEqual(runner.ran("sh"), [["sh", f"{copy_mode}.src/install.sh",
+                                             "--no-shell", "--no-tmux", "--no-relay"]])
+        self.assertTrue((copy_mode / "tmux" / "copy-mode.conf").is_file())
+        self.assertFalse(os.path.lexists(self.home / ".local/bin/copymode"))
+        self.assertEqual(by_phase["post-install"]["details"]["copy_mode"],
+                         {"relay": False, "state": "installed"})
+        self.assertEqual(by_phase["post-install"]["status"], "PASS")
+        self.assertEqual([r for r in by_phase["post-install"]["reasons"]
+                          if r.startswith("copy-mode:")],
+                         ["copy-mode: cargo is not installed, so the relay was not built "
+                          "(copy mode works inside tmux only); install Rust and run again"])
         self.assertIn(["systemctl", "--user", "daemon-reload"], runner.calls)
         # REQ-4: the newly wanted autosave timer is started, after the reload.
         start = ["systemctl", "--user", "start", "tmux-resurrect-autosave.timer"]
@@ -492,6 +551,31 @@ class InstallFlowTests(unittest.TestCase):
         # ~/.gitconfig is a small copied stub that includes the tracked file.
         gitconfig = (self.home / ".gitconfig").read_text()
         self.assertIn("path = ~/.dotfiles/git/gitconfig", gitconfig)
+
+    def test_copy_mode_relay_is_installed_where_cargo_is(self):
+        self.clone()
+        rc, out, runner = self.install(runner=FakeRunner(self.git_env, cargo=True))
+        self.assertEqual(rc, 0, out)
+        self.assert_installed()
+        copy_mode = self.target.data_home / "linux-terminal-copy-mode"
+        # The start-up files of this repository source the installed files
+        # themselves: the upstream installer edits neither them nor the
+        # tmux configuration.
+        self.assertEqual(runner.ran("sh"), [["sh", f"{copy_mode}.src/install.sh",
+                                             "--no-shell", "--no-tmux"]])
+        self.assertTrue(os.access(self.home / ".local/bin/copymode", os.X_OK))
+        post = self.phases()["post-install"]
+        self.assertEqual(post["details"]["copy_mode"], {"relay": True, "state": "installed"})
+        self.assertEqual([r for r in post["reasons"] if r.startswith("copy-mode")], [])
+        # The personal settings are a link into the checkout.
+        self.assertEqual(os.readlink(self.target.config_home / "copymode" / "config"),
+                         str(self.checkout / "config/copymode/config"))
+        # A second run finds it at the pin and runs nothing.
+        rc, out, runner = self.install(runner=FakeRunner(self.git_env, cargo=True))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(runner.ran("sh"), [])
+        self.assertEqual(self.phases()["post-install"]["details"]["copy_mode"],
+                         {"relay": True, "state": "at-pin"})
 
     def test_conflicts_backed_up_exactly_and_sentinel_untouched(self):
         self.clone()

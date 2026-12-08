@@ -73,8 +73,13 @@ Shell aliases:
 
 | Key | Action |
 | --- | ------ |
-| `prefix Escape` or `prefix Enter` | Enter copy mode (vi keys; mouse wheel also works) |
-| copy mode `v` / `y` | Begin selection / yank to clipboard via `pbcopy` |
+| `Alt+Shift+C` | Enter copy mode, as iTerm2's `Shift+Cmd+C` (again to leave). In a plain terminal tab through the `copymode` relay; in tmux the same copy mode opens in a borderless popup over the pane |
+| `prefix Escape` or `prefix Enter` | Enter tmux's own copy mode (vi keys; mouse wheel also works) |
+| copy mode `Space` or `v` / `V` / `Ctrl+V` | Select by character / line / block |
+| copy mode `Alt+C`, `Ctrl+C`, `y` or `Ctrl+K` | Copy to the clipboard via `pbcopy` and leave (with nothing selected: just leave) |
+| copy mode `Esc` or `q` | Leave |
+| copy mode `h j k l` / arrows | Move; up and down keep the column, as in iTerm2 |
+| copy mode `[` / `]` | Previous / next shell prompt (not in the tmux popup) |
 | `prefix ]` | Paste tmux buffer |
 | `prefix p` | Paste the OS clipboard (`pbpaste`) |
 | `Ctrl+V` | Smart paste: text as usual, and lets Codex / Claude Code attach clipboard images |

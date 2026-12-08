@@ -169,8 +169,16 @@ end
 
 -- iTerm2-style copy mode: Alt-Shift-C on Linux, Shift-Cmd-C on macOS, inside
 -- and outside tmux. Uses config.colors and config.keys from above. The module
--- comes from github.com/leekyungmoon/linux-terminal-copy-mode (git submodule).
-package.path = wezterm.home_dir .. '/.dotfiles/vendor/linux-terminal-copy-mode/wezterm/?.lua;' .. package.path
-require('iterm2_copy_mode').apply(config)
+-- comes from github.com/leekyungmoon/linux-terminal-copy-mode, which
+-- install.py installs; without it WezTerm keeps its own copy mode keys.
+local data_home = os.getenv('XDG_DATA_HOME')
+if not data_home or data_home:sub(1, 1) ~= '/' then
+  data_home = wezterm.home_dir .. '/.local/share'
+end
+package.path = data_home .. '/linux-terminal-copy-mode/wezterm/?.lua;' .. package.path
+local found, copy_mode = pcall(require, 'iterm2_copy_mode')
+if found then
+  copy_mode.apply(config)
+end
 
 return config

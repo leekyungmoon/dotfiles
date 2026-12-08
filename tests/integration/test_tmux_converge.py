@@ -200,13 +200,13 @@ class ConvergeRunningTmuxTests(unittest.TestCase):
         for name in ("alpha", "beta", "gamma", "delta"):
             (self.work / name).mkdir(parents=True)
         # ~/.dotfiles: a private copy of the repository's tmux files (nothing
-        # here may write into the repository) plus its bin/ for the bindings
-        # and vendor/ for the copy-mode bindings tmux.conf sources.
+        # here may write into the repository) plus its bin/ for the bindings.
+        # The copy mode bindings tmux.conf sources from the data directory
+        # are not installed here; tmux.conf goes on without them.
         dotfiles = self.home / ".dotfiles"
         shutil.copytree(REPO_ROOT / "tmux", dotfiles / "tmux", symlinks=True,
                         ignore=shutil.ignore_patterns("plugins"))
         (dotfiles / "bin").symlink_to(REPO_ROOT / "bin")
-        (dotfiles / "vendor").symlink_to(REPO_ROOT / "vendor")
         (self.home / ".tmux").symlink_to(dotfiles / "tmux")
         # Plugins where upstream's TPM keeps them and where the new config does.
         for location in (dotfiles / "tmux" / "plugins", self.data / "tmux" / "plugins"):

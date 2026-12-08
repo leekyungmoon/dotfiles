@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Acceptance tests for the copy mode module of vendor/linux-terminal-copy-mode as
-# loaded by config/wezterm/wezterm.lua: the keys WezTerm ends up with, read back with
-# `wezterm show-keys`, which evaluates the config without opening a window.
+# Acceptance tests for the copy mode module of linux-terminal-copy-mode (installed
+# by install.py) as loaded by config/wezterm/wezterm.lua: the keys WezTerm ends up
+# with, read back with `wezterm show-keys`, which evaluates the config without
+# opening a window.
 
 set -uo pipefail
 
@@ -10,6 +11,12 @@ config=${repo_root}/config/wezterm/wezterm.lua
 
 if ! command -v wezterm >/dev/null 2>&1; then
   printf 'SKIP: wezterm is not installed\n' >&2
+  exit 0
+fi
+data=${XDG_DATA_HOME:-}
+[[ ${data} == /* ]] || data=${HOME}/.local/share
+if [[ ! -r ${data}/linux-terminal-copy-mode/wezterm/iterm2_copy_mode.lua ]]; then
+  printf 'SKIP: linux-terminal-copy-mode is not installed (run install.py)\n' >&2
   exit 0
 fi
 

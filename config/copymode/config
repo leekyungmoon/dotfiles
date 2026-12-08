@@ -1,0 +1,9 @@
+# copymode, the relay behind Alt-Shift-C in a plain terminal
+# (linux-terminal-copy-mode). New terminals read this.
+
+# The same clipboard helper as tmux: Wayland, then X11, then macOS, then OSC 52.
+copy-command = $HOME/.dotfiles/bin/pbcopy
+
+# The colours of tmux's copy mode here (mode-style in tmux/tmux.conf).
+selection-bg = #0087af
+selection-fg = #ffffff

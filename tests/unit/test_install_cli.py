@@ -870,6 +870,9 @@ class GenerationTests(TempHome):
         with mock.patch.object(phases, "install_tmux_plugins",
                                side_effect=lambda *a: (events.append("tmux-plugins")
                                                        or ("PASS", [], {}))), \
+                mock.patch.object(phases, "install_copy_mode",
+                                  side_effect=lambda *a: (events.append("copy-mode")
+                                                          or ("PASS", [], {}))), \
                 mock.patch.object(phases, "converge_running_tmux", side_effect=converge), \
                 redirect_stdout(out):
             r = phases.post_install_phase(
@@ -880,7 +883,7 @@ class GenerationTests(TempHome):
         self.assertEqual(r.details["generation"], "g2")
         self.assertTrue(r.details["generation_changed"])
         order = [e.split()[0] if not e.startswith("systemctl") else e for e in events]
-        self.assertEqual(order[0], "tmux-plugins")
+        self.assertEqual(order[:2], ["tmux-plugins", "copy-mode"])
         self.assertLess(order.index("systemctl --user daemon-reload"),
                         order.index("/fake/zsh"))
         self.assertEqual(order[-2:], ["generation", "converge"])

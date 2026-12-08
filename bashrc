@@ -9,6 +9,11 @@ umask 072
 # If not running interactively, don't do anything
 [ -z "$PS1" ] && return
 
+# Keyboard copy mode (Alt-Shift-C) in a plain terminal: see zsh/zshenv.
+_copymode_data=${XDG_DATA_HOME:-$HOME/.local/share}/linux-terminal-copy-mode
+[ -r "$_copymode_data/shell/copymode.bash" ] && . "$_copymode_data/shell/copymode.bash"
+unset _copymode_data
+
 # Platform detection
 platform='linux'
 if [[ `uname` == 'Darwin' ]]; then
