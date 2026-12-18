@@ -501,6 +501,7 @@ RESTORE_FILES = (
     "tmux/resurrect-save",
     "tmux/resurrect-ai-session.py",
     "bin/tmux-pane-scope",
+    "tmux/resurrect-ai-recover",
     "systemd/user/tmux.service",
     "systemd/user/tmux-resurrect-autosave.service",
     "systemd/user/tmux-resurrect-autosave.timer",
@@ -545,7 +546,7 @@ class PortableFilesTests(unittest.TestCase):
 
     def test_scripts_are_executable(self):
         for name in ("tmux/resurrect-save", "tmux/resurrect-ai-session.py",
-                     "bin/tmux-pane-scope"):
+                     "bin/tmux-pane-scope", "tmux/resurrect-ai-recover"):
             mode = (REPO_ROOT / name).stat().st_mode
             self.assertTrue(mode & stat.S_IXUSR, name)
 

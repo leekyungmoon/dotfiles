@@ -39,6 +39,7 @@ PC 재부팅이나 예기치 않은 종료 이후에도 터미널 작업환경�
 | `tmux/resurrect.conf` | plugin 선언과 옵션, 복구 전후 hook, pane scope hook, prefix + C-s 저장 키, `default-command` |
 | `tmux/resurrect-save` | upstream `save.sh`를 lock·hook 검증·복구 전 저장 보류·종료 중 저장 보류와 함께 실행, 복구 hook(`--pre-restore`, `--pre-processes`, `--post-restore`) |
 | `tmux/resurrect-ai-session.py` | 저장본의 AI pane 명령을 확인된 resume 명령으로 교체, 칸이 밀린 pane 줄 복원, 종료 중에 AI 대화가 빠진 저장본 폐기 |
+| `tmux/resurrect-ai-recover` | 로그인 뒤 확인: 복구한 저장본의 Codex·Claude 대화가 실행 중인지 보고, 없는 것을 원래 pane에서 다시 실행(`--apply`) |
 | `bin/tmux-pane-scope` | pane마다 별도 systemd scope로 옮김(tmux 서버와 메모리 계정 분리) |
 | `systemd/user/tmux.service` | 로그인 시 `tmux/tmux-service-start`로 tmux 백그라운드 시작, 종료 시 저장 후 서버 종료 |
 | `tmux/tmux-service-start` | 데스크톱 변수와 X 쿠키를 받은 뒤 tmux 시작(`--sync`: 로그인마다 갱신) |
@@ -242,6 +243,15 @@ scope")에서 실행되므로 그 scope들도 함께 멈춘다. 그러면 Codex�
   `codex resume <ID>`는 예전 ID로 남기 때문이다. 명령줄 ID는 실행 중 증거가
   없거나 같은 ID일 때만 쓰고, 서로 다르면 확인된 대화를 쓰며 확인할 수 없으면
   빈 shell로 복구한다.
+- 여러 TUI가 공유 app-server에 붙는 Codex 버전(0.178에서 확인)에서는 lock을
+  TUI 프로세스가 아니라 app-server가 잡는다. 그러면 확인할 수 있는 것은
+  명령줄의 `codex resume <ID>`뿐이다. `codex`로 새로 시작한 대화는 빈 shell로
+  복구되고, TUI 안에서 /new, /resume으로 바꾼 대화는 명령줄의 예전 ID로
+  저장된다.
+- 인터넷 연결 없이 로그인하면 복구된 Codex가 곧 스스로 끝날 수 있다(원인은
+  확인하지 못했다). 끝난 pane은 다음 저장에서 빈 shell로 기록되지만,
+  `resurrect-ai-recover`는 로그인 때 복구한 저장본을 근거로 쓰므로 연결된 뒤
+  `--apply`로 다시 띄울 수 있다(아래 사용법).
 - PC를 끄면 마지막 자동 저장(최대 1분 전)의 상태로 복구된다. 예기치 않은 종료
   에서도 마지막 저장 이후 약 1분의 변경은 누락될 수 있다. 저장 실패나 디스크
   문제까지 포함한 절대적인 1분 보장은 아니다.
@@ -261,6 +271,31 @@ scope")에서 실행되므로 그 scope들도 함께 멈춘다. 그러면 Codex�
 
 ```sh
 systemctl --user status tmux.service tmux-resurrect-autosave.timer
+```
+
+- 로그인 뒤 확인. 이 tmux 서버가 시작할 때 복구한 저장본의 Codex·Claude
+  대화가 모두 실행 중이면 `RESULT: PASS`(종료 코드 0)다. 그 저장본이 종료 중에
+  찍힌 것이면(직전 저장본의 대화가 대부분 빠졌으면) FAIL로 알리고 근거로 쓸
+  저장본 이름을 보여 준다.
+
+```sh
+~/.dotfiles/tmux/resurrect-ai-recover
+```
+
+- 실행 중이 아닌 대화를 원래 pane에서 다시 띄우기. 같은 위치에서 기록된
+  디렉터리(또는 그 대화가 시작된 디렉터리)에 있고, 프로그램이 돌지 않는 빈
+  프롬프트의 shell에만 하나씩 입력한다. 남은 메모리가 3GB
+  (`--min-available-gb`)보다 적으면 멈춘다.
+
+```sh
+~/.dotfiles/tmux/resurrect-ai-recover --apply
+```
+
+- 다른 저장본을 근거로 쓰기(예: 위 확인이 알려 준 저장본). `--apply` 없이
+  실행하면 표만 출력한다.
+
+```sh
+~/.dotfiles/tmux/resurrect-ai-recover --snapshot tmux_resurrect_YYYYMMDDTHHMMSS.txt
 ```
 
 - pane이 자기 scope에서 실행 중인지 확인(`managed`가 true면 이 서버의 pane을
@@ -326,6 +361,13 @@ tmux show-environment -g WAYLAND_DISPLAY DISPLAY
     디렉터리가 있는지, 종료 순서와 1분 타이머, 저장 보류(75)가 unit 실패가
     아닌지, tmux.conf와 resurrect.conf가 선언한 plugin이 모두 commit으로
     고정됐는지.
+- `tests/unit/test_resurrect_ai_recover.py`
+  - 저장 hook이 쓰는 형태의 resume 명령만 받아들이는지(명령 덧붙이기, 다른
+    옵션, 상대경로 실행 파일 거부), 끝나지 않은 저장본을 알아보는지, 서버가
+    시작할 때 복구한 저장본과 종료 중에 찍힌 저장본을 찾는지, pane마다 가장
+    최근 기록만 쓰는지.
+  - 입력하면 안 되는 pane 상태를 모두 거부하는지, 공유 Codex app-server가 잡은
+    대화를 실행 중으로 세지 않는지.
 - `tests/unit/test_tmux_pane_scope.py` (가짜 tmux·systemd·cgroup)
   - scope 이름이 `resurrect-save`가 종료 때 보는 `tmux-pane-*.scope`와 맞는지
     (같은 이름이 있어 새 이름으로 다시 만들 때도), `tmux.service`가 띄운 서버만
@@ -369,6 +411,13 @@ tmux show-environment -g WAYLAND_DISPLAY DISPLAY
   - 타이머 저장도 같은 상황에서, 그리고 저장 도중에 종료가 시작된 경우에
     `last`를 바꾸지 않는지.
   - 사용자가 끝낸 대화는 다음 저장과 평소의 종료 저장에서 빠지는지.
+  - `resurrect-ai-recover`: 저장본을 근거로 표만 출력할 때는 아무것도 입력하지
+    않고, `--apply`는 없는 대화를 원래 pane에서 다시 띄우며, 이미 실행 중인
+    대화는 다시 띄우지 않는지. 프롬프트에 입력 중인 글자가 있거나, 프로그램이
+    돌고 있거나, 디렉터리가 다르거나, 대화 기록이 없거나, pane이 없거나,
+    메모리가 모자라면 입력하지 않는지. 로그인 뒤 확인이 종료 중에 찍힌 저장본을
+    복구한 경우를 FAIL로 알리는지, 로그인 뒤 끝난 대화를 `--apply`로 다시
+    띄우는지, 종료 재현 뒤의 로그인에서 PASS인지.
   - pane scope 연결: `tmux.service`가 띄운 것처럼 꾸민 서버(기본 socket,
     `INVOCATION_ID`, 가짜 `systemctl show`)에서 새 창·pane·세션이 만들어진 직후
     scope 요청이 가는지(가짜 `busctl`), 복구 때는 pane을 옮기는 요청이 그 안의

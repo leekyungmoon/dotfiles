@@ -724,6 +724,14 @@ class ResurrectIntegration(ResurrectServer):
         self.assertEqual(self.pane_ai("ai:1.1"), [("claude", ID_A)])
         self.assertEqual(self.pane_ai("ai:2.1"), [("codex", ID_B)])
         self.assertEqual(self.pane_ai("ai:3.1"), [])
+        # The check to run after a reboot agrees.
+        self.write_transcripts()
+        checked = self.recover().stdout
+        self.assertIn(f"it restored {target}", checked)
+        self.assertIn("RESULT: PASS", checked)
+        self.assertEqual(sorted(self.rows(checked)), sorted([ID_A, ID_B]))
+        for line in self.rows(checked).values():
+            self.assertTrue(line.endswith("running"), line)
 
     def test_stop_hook_while_pane_scopes_are_stopped_keeps_last(self):
         # The observed failure: every pane scope is "deactivating" (the
@@ -804,6 +812,166 @@ class ResurrectIntegration(ResurrectServer):
         time.sleep(1.0)
         self.assertFalse((self.home / "timeline").exists() and "busctl" in
                          (self.home / "timeline").read_text())
+
+    # resurrect-ai-recover ----------------------------------------------------
+
+    PROMPT = r"bash-[\d.]+\$"  # the test shell's empty prompt
+
+    def recover(self, *args, check=True):
+        return self.run_command([
+            TMUX_DIR / "resurrect-ai-recover", "--prompt-regex", self.PROMPT,
+            "--wait", "15", "--settle", "1", *args,
+        ], check=check)
+
+    def write_transcripts(self):
+        projects = self.home / ".claude/projects/-work-alpha"
+        projects.mkdir(parents=True, exist_ok=True)
+        (projects / f"{ID_A}.jsonl").write_text("{}\n")
+        day = self.home / ".codex/sessions/2026/01/01"
+        day.mkdir(parents=True, exist_ok=True)
+        (day / f"rollout-2026-01-01T00-00-00-{ID_B}.jsonl").write_text(json.dumps({
+            "type": "session_meta",
+            "payload": {"id": ID_B, "thread_source": "user",
+                        "cwd": str(self.work / "beta")},
+        }) + "\n")
+
+    def lose_ai_in_a_shutdown_save(self):
+        """What a shutdown left before resurrect-save learned to skip it:
+        "last" names idle shells, the snapshot before it the sessions."""
+        self.fixture(with_ai=True)
+        self.save()
+        evidence = self.snapshot_target()
+        self.write_transcripts()
+        self.end_ai("ai:1.1", "ai:2.1", "ai:3.1")
+        time.sleep(1.1)
+        self.save()
+        self.assertEqual(self.saved_commands()[("ai", "1")], ":")
+        (self.home / "ai-trace").unlink()
+        return evidence
+
+    def rows(self, output):
+        """Table rows of resurrect-ai-recover by conversation ID."""
+        return {
+            line.split()[4]: line for line in output.splitlines()
+            if re.search(r"\s(claude|codex)\s+[0-9a-f-]{36}\s", line)
+        }
+
+    def test_recover_lists_then_starts_the_sessions_of_a_snapshot(self):
+        evidence = self.lose_ai_in_a_shutdown_save()
+        listed = self.recover("--snapshot", evidence, check=False)
+        self.assertEqual(listed.returncode, 1, listed.stdout)
+        rows = self.rows(listed.stdout)
+        self.assertEqual(sorted(rows), sorted([ID_A, ID_B]))
+        for conversation, line in rows.items():
+            with self.subTest(conversation=conversation):
+                self.assertIn(evidence.removeprefix("tmux_resurrect_").removesuffix(".txt"), line)
+                self.assertTrue(line.endswith("missing"), line)
+        time.sleep(0.5)
+        self.assertEqual(self.trace(), [])  # listing typed nothing
+
+        applied = self.recover("--snapshot", evidence, "--apply")
+        for line in self.rows(applied.stdout).values():
+            self.assertTrue(line.endswith("started"), line)
+        self.assertIn("RESULT: PASS", applied.stdout)
+        self.assertEqual(sorted(self.trace()), sorted([
+            f"claude --resume {ID_A}", f"codex resume {ID_B}",
+        ]))
+        self.assertEqual(self.pane_ai("ai:1.1"), [("claude", ID_A)])
+        self.assertEqual(self.pane_ai("ai:2.1"), [("codex", ID_B)])
+
+        # Running now: a second run starts nothing twice.
+        again = self.rows(self.recover("--snapshot", evidence, "--apply").stdout)
+        self.assertTrue(again[ID_A].endswith("running"), again[ID_A])
+        self.assertTrue(again[ID_B].endswith("running"), again[ID_B])
+        self.assertEqual(len(self.trace()), 2)
+
+    def test_recover_never_types_into_a_pane_that_is_not_an_idle_shell(self):
+        evidence = self.lose_ai_in_a_shutdown_save()
+
+        def refused(conversation, reason, *args):
+            # Listing gives the same verdict as --apply and starts nothing in
+            # the other pane, which the next step still needs idle.
+            output = self.recover("--snapshot", evidence, *args, check=False).stdout
+            line = self.rows(output)[conversation]
+            self.assertIn(reason, line)
+            self.assertNotIn("started", line)
+
+        # Not enough memory: --apply starts nothing at all.
+        for conversation in (ID_A, ID_B):
+            refused(conversation, "skipped (stopped: MemAvailable",
+                    "--apply", "--min-available-gb", "1000000")
+        # Something typed at the prompt but not run.
+        self.tmux("send-keys", "-t", "ai:1.1", "-l", "echo half")
+        refused(ID_A, "text typed at the prompt")
+        # A program in the foreground (what an ssh session would look like).
+        self.tmux("send-keys", "-t", "ai:1.1", "C-u")
+        self.tmux("send-keys", "-t", "ai:1.1", "sleep 600", "Enter")
+        self.wait_until(
+            lambda: self.tmux("display-message", "-p", "-t", "ai:1.1",
+                              "#{pane_current_command}") == "sleep",
+            "sleep to start",
+        )
+        refused(ID_A, "the foreground is not a shell: sleep")
+        # The shell moved to another directory.
+        self.tmux("send-keys", "-t", "ai:2.1", "cd /", "Enter")
+        self.wait_until(
+            lambda: self.tmux("display-message", "-p", "-t", "ai:2.1",
+                              "#{pane_current_path}") == "/",
+            "cd",
+        )
+        refused(ID_B, "working directory differs")
+        # No transcript: the conversation cannot be resumed.
+        self.tmux("send-keys", "-t", "ai:2.1", f"cd {self.work / 'beta'}", "Enter")
+        self.wait_until(
+            lambda: self.tmux("display-message", "-p", "-t", "ai:2.1",
+                              "#{pane_current_path}") == str(self.work / "beta"),
+            "cd back",
+        )
+        for path in (self.home / ".codex/sessions").rglob("*.jsonl"):
+            path.unlink()
+        refused(ID_B, "no transcript of the conversation")
+        # The pane is gone.
+        self.tmux("kill-window", "-t", "ai:2")
+        refused(ID_B, "no pane at that position")
+        time.sleep(0.5)
+        self.assertEqual(self.trace(), [])  # nothing was ever started
+
+    def test_check_after_login_flags_a_snapshot_taken_during_shutdown(self):
+        # Every reboot looked like this before the fix: the server restored a
+        # snapshot taken after the sessions had been stopped.
+        evidence = self.lose_ai_in_a_shutdown_save()
+        time.sleep(1.1)  # the server below starts after the snapshot's second
+        self.restart_server()
+        self.restore()
+        checked = self.recover(check=False)
+        self.assertEqual(checked.returncode, 1, checked.stdout + checked.stderr)
+        self.assertIn("taken while the session was shutting down", checked.stdout)
+        self.assertIn(f"--snapshot {evidence}", checked.stdout)
+        self.assertIn("RESULT: FAIL", checked.stdout)
+        time.sleep(0.5)
+        self.assertEqual(self.trace(), [])
+
+    def test_check_then_apply_restarts_a_session_that_ended_after_login(self):
+        # E.g. Codex leaving on its own when the login had no network yet.
+        self.fixture(with_ai=True)
+        self.save()
+        self.write_transcripts()
+        time.sleep(1.1)  # the server below starts after the snapshot's second
+        self.restart_server()
+        self.restore()
+        self.wait_for_trace(2)
+        self.end_ai("ai:2.1")  # Codex leaves
+        missing = self.recover(check=False)
+        self.assertEqual(missing.returncode, 1)
+        rows = self.rows(missing.stdout)
+        self.assertTrue(rows[ID_A].endswith("running"), rows[ID_A])
+        self.assertTrue(rows[ID_B].endswith("missing"), rows[ID_B])
+        self.assertIn("RESULT: FAIL - not every session is running", missing.stdout)
+
+        fixed = self.rows(self.recover("--apply").stdout)
+        self.assertTrue(fixed[ID_B].endswith("started"), fixed[ID_B])
+        self.assertEqual(self.pane_ai("ai:2.1"), [("codex", ID_B)])
+        self.assertIn("RESULT: PASS", self.recover().stdout)
 
     def test_restored_ordinary_command_is_replayed_as_quoted_argv(self):
         # SEC-3: resurrect types the saved command into the pane shell.
