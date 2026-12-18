@@ -111,6 +111,12 @@ manifest의 commit 그대로 받는다.
   그래서 설정을 불러올 때 zsh가 있으면 `zsh -il`, 없으면 비워 두어 tmux가
   기본 shell을 login shell로 띄운다. zsh를 나중에 설치했다면 설정을 다시
   불러온다(prefix + r).
+- **제목이 빈 pane:** tmux-resurrect의 save.sh는 pane 정보를 탭으로 나눠
+  `read`로 읽는데, bash는 IFS가 공백 문자(탭 포함)이면 빈 칸을 옆 칸과 합친다.
+  그래서 제목이 빈 pane은 뒤의 칸이 모두 한 칸씩 밀린 채 저장되고, 복구하면 홈
+  디렉터리에서 열리며 명령도 잃는다. 저장 hook은 이런 줄을 실행 중인 pane의
+  정보로 다시 쓰고, 제목이 비어 있으면 디렉터리 이름을 제목으로 쓴다. 명령이
+  여러 줄로 저장되어 생긴, 어느 종류에도 속하지 않는 줄은 지운다.
 - tmux 3.4(Ubuntu 24.04)는 `show-option -v` 출력에서 `$`를 `\$`로 바꾸므로,
   plugin 옵션 값에는 `$`를 넣지 않고 설정을 불러올 때 절대경로로 계산한다.
 
@@ -239,6 +245,9 @@ tmux show-environment -g WAYLAND_DISPLAY DISPLAY
     (`a;cmd` 같은 인자가 명령이 되지 않는지), 맞지 않으면 비우는지. 확인되지
     않은 AI 명령은 비우는지. 저장본 쓰기가 원자적이며 0600이고, 성공 표시가
     성공한 경우에만 남는지.
+  - 제목이 빈 pane 때문에 칸이 밀린 줄을 실행 중인 pane 정보로 다시 쓰는지
+    (디렉터리, 명령, AI resume 명령), 제목에 든 탭도 고치는지, 어느 종류에도
+    속하지 않는 줄은 지우는지.
   - 이 기능의 파일(tmux.conf 포함)에 특정 사용자 홈의 절대경로, 고정된 DISPLAY
     값, 특정 PC의 개인 설정 설명이 없는지. unit이 `graphical-session.target`
     뒤에 시작하고 로그아웃에 묶이지 않는지, 두 unit의 PATH에 설치기 도구
@@ -270,6 +279,8 @@ tmux show-environment -g WAYLAND_DISPLAY DISPLAY
     Claude 대화만 다시 실행되고 ID를 모르는 Claude pane은 빈 shell로 남는지,
     다시 복구해도 기존 pane 프로세스가 유지되는지.
   - 저장 hook이 실패하면 이전 저장본이 유지되는지.
+  - 제목을 비운 pane을 저장·복구해도 저장본의 줄이 온전하고 그 pane이 원래
+    디렉터리로 돌아오는지.
   - 로그인용 임시 세션이 복구 전에는 남고, 복구 후에만 정리되는지. 나중의
     수동 복구는 그 세션을 지우지 않는지.
 

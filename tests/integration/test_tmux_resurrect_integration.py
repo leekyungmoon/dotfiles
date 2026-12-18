@@ -544,6 +544,27 @@ class ResurrectIntegration(PinnedPlugins):
         self.save()
         self.assertNotEqual(self.snapshot_target(), target)
 
+    def test_pane_without_a_title_comes_back_in_its_directory(self):
+        # save.sh splits each pane row on tabs with `read`, which merges an
+        # empty field away: a pane whose title was empty came back in $HOME.
+        self.fixture()
+        self.tmux("select-pane", "-t", "shell:1.2", "-T", "")
+        self.assertEqual(
+            self.tmux("display-message", "-p", "-t", "shell:1.2", "#{pane_title}"), ""
+        )
+        expected = self.panes()
+        self.save()
+        for line in (self.state / "last").read_text().splitlines():
+            fields = line.split("\t")
+            if fields[0] == "pane":
+                self.assertEqual(len(fields), 11, line)
+                self.assertTrue(fields[7].startswith(":"), line)
+                self.assertTrue(all(fields), line)
+        self.restart_server()
+        self.restore()
+        self.tmux("kill-session", "-t", "bootstrap")
+        self.assertEqual(self.panes(), expected)
+
     def test_restored_ordinary_command_is_replayed_as_quoted_argv(self):
         # SEC-3: resurrect types the saved command into the pane shell.
         name = "a;touch PWNED;#"

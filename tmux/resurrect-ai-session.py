@@ -25,6 +25,8 @@ ROLLOUT_UUID_RE = re.compile(
 )
 SESSION_META_MAX_BYTES = 64 * 1024
 SAFE_OPTION_VALUE_RE = re.compile(r"[A-Za-z0-9_.:@/+\[\]-]{1,128}")
+# Line types tmux-resurrect's save.sh writes.
+ROW_TYPES = {"pane", "window", "state", "grouped_session"}
 
 
 def proc_stat(pid: int) -> tuple[int, int] | None:
@@ -401,9 +403,13 @@ def requoted_command(saved: str, children: Iterable[list[str]]) -> str:
     return shlex.join(argv)
 
 
-def live_panes() -> dict[tuple[str, str, str], int]:
+def live_pane_table() -> dict[tuple[str, str, str], dict[str, object]]:
+    """Every live pane by (session, window index, pane index)."""
+    names = ("pid", "active", "command", "path", "title")
     pane_format = "\t".join((
         "#{session_name}", "#{window_index}", "#{pane_index}", "#{pane_pid}",
+        "#{pane_active}", "#{pane_current_command}", "#{pane_current_path}",
+        "#{pane_title}",  # last: a title may hold anything, even a tab
     ))
     completed = subprocess.run(
         ["tmux", "list-panes", "-a", "-F", pane_format],
@@ -412,16 +418,55 @@ def live_panes() -> dict[tuple[str, str, str], int]:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    result: dict[tuple[str, str, str], int] = {}
-    for line in completed.stdout.splitlines():
-        fields = line.split("\t")
-        if len(fields) != 4:
+    result: dict[tuple[str, str, str], dict[str, object]] = {}
+    for line in completed.stdout.split("\n"):
+        if not line:
+            continue
+        fields = line.split("\t", 3 + len(names) - 1)
+        if len(fields) != 3 + len(names) or not fields[3].isdigit():
             raise RuntimeError("unexpected tmux list-panes row")
-        key = tuple(fields[:3])
+        key = (fields[0], fields[1], fields[2])
         if key in result:
             raise RuntimeError(f"duplicate live pane key: {key!r}")
-        result[key] = int(fields[3])
+        pane: dict[str, object] = dict(zip(names, fields[3:]))
+        pane["pid"] = int(fields[3])
+        result[key] = pane
     return result
+
+
+def live_panes() -> dict[tuple[str, str, str], int]:
+    """The pid of every live pane by (session, window index, pane index)."""
+    return {key: int(pane["pid"]) for key, pane in live_pane_table().items()}
+
+
+def shifted(fields: list[str]) -> bool:
+    """Whether save.sh wrote this pane row with its fields out of place.
+
+    save.sh reads tmux's output with `IFS=$'\\t' read`, and bash merges an
+    empty field into its neighbour when IFS is whitespace, as a tab is.  With
+    an empty pane title every field after it moves one place left: the
+    directory lands in the title, the pane's active flag in the directory,
+    and so on.  restore.sh then opens the pane in $HOME and loses its
+    command.  The fields before the title, the pane's key among them, are
+    still right.
+    """
+    return len(fields) != 11 or not fields[7].startswith(":")
+
+
+def rebuilt_row(
+    fields: list[str], pane: dict[str, object], children: list[list[str]]
+) -> list[str]:
+    """The pane row save.sh meant to write, from the live pane."""
+    path = str(pane["path"])
+    # Never empty again, or restore.sh's own `read` shifts the row.
+    title = re.sub(r"[\t\n]", " ", str(pane["title"])) or Path(path).name or "-"
+    # save.sh writes `echo $dir | sed 's/ /\\ /'`: the words joined by single
+    # spaces, the first space escaped.
+    directory = " ".join(path.split()).replace(" ", "\\ ", 1)
+    # save.sh's ps strategy: the command line of the pane's child process.
+    full = " ".join(children[0]) if len(children) == 1 else ""
+    return fields[:6] + [title, ":" + directory, str(pane["active"]),
+                         str(pane["command"]), ":" + full]
 
 
 def enrich_state(
@@ -429,6 +474,7 @@ def enrich_state(
     panes: dict[tuple[str, str, str], int],
     identity: Callable[[int], list[str] | None] | None = None,
     commands: Callable[[int], list[list[str]]] | None = None,
+    details: dict[tuple[str, str, str], dict[str, object]] | None = None,
 ) -> list[str]:
     identity = identity or ai_resume_command
     commands = commands or child_commands
@@ -438,10 +484,14 @@ def enrich_state(
         ending = "\n" if line.endswith("\n") else ""
         body = line[:-1] if ending else line
         fields = body.split("\t")
-        if not fields or fields[0] != "pane":
-            result.append(line)
+        if fields[0] != "pane":
+            # Anything but save.sh's own rows is the rest of a full command
+            # that ran over several lines (its ps strategy found more than
+            # one process); restore.sh would misread it.
+            if fields[0] in ROW_TYPES:
+                result.append(line)
             continue
-        if len(fields) != 11:
+        if len(fields) < 6:
             raise RuntimeError("unexpected tmux-resurrect pane row")
         key = (fields[1], fields[2], fields[5])
         if key in seen:
@@ -449,6 +499,10 @@ def enrich_state(
         seen.add(key)
         if key not in panes:
             raise RuntimeError(f"snapshot pane is not live: {key!r}")
+        if shifted(fields):
+            if details is None or key not in details:
+                raise RuntimeError("unexpected tmux-resurrect pane row")
+            fields = rebuilt_row(fields, details[key], commands(panes[key]))
         command = identity(panes[key])
         if command is not None:
             fields[10] = ":" + (shlex.join(command) if command else "")
@@ -494,7 +548,10 @@ def run(state_path: Path) -> None:
     marker = Path(marker_value) if marker_value else Path(str(state_path) + ".ai-ok")
     marker.unlink(missing_ok=True)
     lines = state_path.read_text(encoding="utf-8").splitlines(keepends=True)
-    enriched = enrich_state(lines, live_panes())
+    table = live_pane_table()
+    enriched = enrich_state(
+        lines, {key: int(pane["pid"]) for key, pane in table.items()}, details=table,
+    )
     atomic_write(state_path, "".join(enriched))
     atomic_write(marker, state_path.name + "\n")
 

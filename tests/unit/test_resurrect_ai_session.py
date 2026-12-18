@@ -28,10 +28,18 @@ ID_B = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 
 
 def pane_line(command="zsh", full=":zsh"):
+    """A pane row the way tmux-resurrect's save.sh writes it."""
     return "\t".join((
-        "pane", "work", "2", "1", "-", "5", "title", "/tmp", "1",
+        "pane", "work", "2", "1", ":-", "5", "title", ":/tmp", "1",
         command, full,
     )) + "\n"
+
+
+def live_table(pid=123, title="title", path="/tmp", command="zsh"):
+    """live_pane_table() for the one pane pane_line() describes."""
+    return {("work", "2", "5"): {
+        "pid": pid, "active": "1", "command": command, "path": path, "title": title,
+    }}
 
 
 class ParserTests(unittest.TestCase):
@@ -291,7 +299,7 @@ class RewriteTests(unittest.TestCase):
             state.write_text(pane_line("zsh", ":old"))
             marker = Path(str(state) + ".ai-ok")
             marker.write_text("stale\n")
-            with mock.patch.object(MODULE, "live_panes", return_value=self.panes), \
+            with mock.patch.object(MODULE, "live_pane_table", return_value=live_table()), \
                  mock.patch.object(
                      MODULE, "ai_resume_command",
                      return_value=["codex", "resume", ID_A],
@@ -302,7 +310,7 @@ class RewriteTests(unittest.TestCase):
             self.assertEqual(marker.read_text(), "last\n")
 
             marker.write_text("stale\n")
-            with mock.patch.object(MODULE, "live_panes", return_value={}):
+            with mock.patch.object(MODULE, "live_pane_table", return_value={}):
                 with self.assertRaises(RuntimeError):
                     MODULE.run(state)
             self.assertFalse(marker.exists())
@@ -315,13 +323,85 @@ class RewriteTests(unittest.TestCase):
             with mock.patch.dict(
                 "os.environ", {"TMUX_RESURRECT_HOOK_OK": str(marker)}
             ), mock.patch.object(
-                MODULE, "live_panes", return_value=self.panes
+                MODULE, "live_pane_table", return_value=live_table()
             ), mock.patch.object(MODULE, "ai_resume_command", return_value=None), \
                  mock.patch.object(MODULE, "child_commands", return_value=[]):
                 MODULE.run(state)
             self.assertEqual(marker.read_text(), "snapshot\n")
             self.assertFalse(Path(str(state) + ".ai-ok").exists())
 
+
+
+class ShiftedRowTests(unittest.TestCase):
+    """save.sh shifts the row of a pane without a title; the hook rebuilds it."""
+
+    key = ("work", "2", "5")
+
+    @staticmethod
+    def shifted_line(path, command, pid):
+        # What save.sh writes when #{pane_title} is empty: `read` merges the
+        # empty title away, so the directory lands in the title, the active
+        # flag in the directory, ... and the full command is looked up for
+        # the history size instead of the pane pid.
+        return "\t".join((
+            "pane", "work", "2", "1", ":-", "5", ":" + path.replace(" ", "\\ ", 1),
+            "1", command, str(pid), ":",
+        )) + "\n"
+
+    def enrich(self, lines, identity=None, children=(), **live):
+        return MODULE.enrich_state(
+            lines, {self.key: 123}, identity or (lambda _: None),
+            lambda _: [list(argv) for argv in children],
+            details=live_table(**live),
+        )
+
+    def test_row_is_rebuilt_from_the_live_pane(self):
+        line = self.shifted_line("/srv/a b", "vim", 123)
+        out = self.enrich([line], children=[["vim", "notes v2.txt"]],
+                          title="", path="/srv/a b", command="vim")
+        self.assertEqual(out, ["\t".join((
+            "pane", "work", "2", "1", ":-", "5", "a b", ":/srv/a\\ b", "1", "vim",
+            ":vim 'notes v2.txt'",
+        )) + "\n"])
+        # restore.sh reads the row back with the same `read`: no field is empty.
+        self.assertTrue(all(field for field in out[0].rstrip("\n").split("\t")))
+
+    def test_ai_pane_keeps_its_resume_command_and_directory(self):
+        out = self.enrich([self.shifted_line("/srv/project", "node", 123)],
+                          identity=lambda _: ["codex", "resume", ID_A],
+                          title="", path="/srv/project", command="node")
+        fields = out[0].rstrip("\n").split("\t")
+        self.assertEqual(fields[6:], ["project", ":/srv/project", "1", "node",
+                                      f":codex resume {ID_A}"])
+
+    def test_title_with_a_tab_is_rebuilt_too(self):
+        line = "\t".join(("pane", "work", "2", "1", ":-", "5", "a", "b",
+                          ":/tmp", "1", "zsh", ":")) + "\n"
+        out = self.enrich([line], title="a\tb")
+        self.assertEqual(out[0].rstrip("\n").split("\t")[6:],
+                         ["a b", ":/tmp", "1", "zsh", ":"])
+
+    def test_lines_that_are_no_row_are_dropped(self):
+        window = "window\twork\t2\t:name\t1\t:*\tlayout\t:\n"
+        out = self.enrich([pane_line("zsh", ":ps tail"), "  second process line\n",
+                           window, "state\twork\twork\n"])
+        self.assertEqual(out[1:], [window, "state\twork\twork\n"])
+        self.assertEqual(len(out), 3)
+
+    def test_shifted_row_without_the_live_pane_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "unexpected tmux-resurrect pane row"):
+            MODULE.enrich_state([self.shifted_line("/x", "zsh", 123)], {self.key: 123},
+                                lambda _: None, lambda _: [])
+
+    def test_live_table_parses_tmux_output_and_keeps_tabs_in_titles(self):
+        output = "work\t2\t5\t123\t1\tvim\t/srv/a b\ta\tb\nwork\t2\t6\t124\t0\tzsh\t/srv\t\n"
+        done = MODULE.subprocess.CompletedProcess([], 0, output, "")
+        with mock.patch.object(MODULE.subprocess, "run", return_value=done):
+            table = MODULE.live_pane_table()
+        self.assertEqual(table[("work", "2", "5")], {
+            "pid": 123, "active": "1", "command": "vim", "path": "/srv/a b", "title": "a\tb",
+        })
+        self.assertEqual(table[("work", "2", "6")]["title"], "")
 
 
 SOURCE_USER_PATH = re.compile(r"/home/[A-Za-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+")
