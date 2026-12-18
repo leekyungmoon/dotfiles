@@ -41,6 +41,7 @@ PC 재부팅이나 예기치 않은 종료 이후에도 터미널 작업환경�
 | `tmux/resurrect-ai-session.py` | 저장본의 AI pane 명령을 확인된 resume 명령으로 교체, 칸이 밀린 pane 줄 복원, 종료 중에 AI 대화가 빠진 저장본 폐기 |
 | `tmux/resurrect-ai-recover` | 로그인 뒤 확인: 복구한 저장본의 Codex·Claude 대화가 실행 중인지 보고, 없는 것을 원래 pane에서 다시 실행(`--apply`) |
 | `bin/tmux-pane-scope` | pane마다 별도 systemd scope로 옮김(tmux 서버와 메모리 계정 분리) |
+| `bin/tmux-save-latency` | 자동 저장 중 tmux 서버 응답 지연 측정 |
 | `systemd/user/tmux.service` | 로그인 시 `tmux/tmux-service-start`로 tmux 백그라운드 시작, 종료 시 저장 후 서버 종료 |
 | `tmux/tmux-service-start` | 데스크톱 변수와 X 쿠키를 받은 뒤 tmux 시작(`--sync`: 로그인마다 갱신) |
 | `systemd/user/tmux-gui-env.service` | 로그인마다 살아 있는 tmux의 화면·클립보드 변수 갱신 |
@@ -305,6 +306,15 @@ systemctl --user status tmux.service tmux-resurrect-autosave.timer
 ~/.dotfiles/bin/tmux-pane-scope status
 ```
 
+- 자동 저장이 입력을 느리게 하는지 측정(저장 10회, 약 11분). tmux 서버에
+  25ms마다 `display-message`를 보내 왕복 시간을 재고, 사용자 journal의 자동 저장
+  시작·끝으로 저장 중과 그 밖을 나눈다. 저장 중 p99가 50ms 이하이고 최대가
+  200ms 이하이거나, 둘 다 저장 밖의 1.5배 이내이면 PASS다.
+
+```sh
+~/.dotfiles/bin/tmux-save-latency
+```
+
 - 1분 자동 저장 끄기:
 
 ```sh
@@ -368,6 +378,10 @@ tmux show-environment -g WAYLAND_DISPLAY DISPLAY
     최근 기록만 쓰는지.
   - 입력하면 안 되는 pane 상태를 모두 거부하는지, 공유 Codex app-server가 잡은
     대화를 실행 중으로 세지 않는지.
+- `tests/unit/test_tmux_save_latency.py`
+  - 백분위 계산, 판정(절대 기준, 저장 밖과 비교한 상대 기준), journal의 자동
+    저장 시작·끝을 짝지어 표본을 나누는지(측정 전에 시작했거나 아직 안 끝난
+    저장은 어느 쪽에도 넣지 않음).
 - `tests/unit/test_tmux_pane_scope.py` (가짜 tmux·systemd·cgroup)
   - scope 이름이 `resurrect-save`가 종료 때 보는 `tmux-pane-*.scope`와 맞는지
     (같은 이름이 있어 새 이름으로 다시 만들 때도), `tmux.service`가 띄운 서버만
