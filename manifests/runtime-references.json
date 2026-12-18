@@ -750,6 +750,13 @@
       "purpose": "autosave timer runs the save wrapper from the checkout (read-only)"
     },
     {
+      "file": "systemd/user/tmux-resurrect-autosave.service",
+      "line": "ExecStartPost=-%h/.dotfiles/bin/tmux-pane-scope sweep",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "every autosave run also moves panes the tmux hooks missed out of tmux.service (read-only; moves processes between cgroups)"
+    },
+    {
       "file": "systemd/user/tmux.service",
       "line": "ExecStop=-%h/.dotfiles/tmux/resurrect-save",
       "kind": "link",
@@ -776,6 +783,27 @@
       "kind": "link",
       "classification": "runtime-link",
       "purpose": "post-save hook script executed from the checkout (run as a script, so no bytecode)"
+    },
+    {
+      "file": "tmux/resurrect.conf",
+      "line": "set-hook -g after-new-window[50] { run-shell -b '\"$HOME/.dotfiles/bin/tmux-pane-scope\" hook #{pane_pid} #{pane_id} >/dev/null 2>&1' }",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "a new window is moved out of tmux.service before its first program starts (read-only; moves processes between cgroups)"
+    },
+    {
+      "file": "tmux/resurrect.conf",
+      "line": "set-hook -g after-split-window[50] { run-shell -b '\"$HOME/.dotfiles/bin/tmux-pane-scope\" hook #{pane_pid} #{pane_id} >/dev/null 2>&1' }",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "a new pane is moved out of tmux.service before its first program starts (read-only; moves processes between cgroups)"
+    },
+    {
+      "file": "tmux/resurrect.conf",
+      "line": "set-hook -g session-created[50] { run-shell -b '\"$HOME/.dotfiles/bin/tmux-pane-scope\" hook #{pane_pid} #{pane_id} >/dev/null 2>&1' }",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "the first pane of a new session is moved out of tmux.service before its first program starts (read-only; moves processes between cgroups)"
     },
     {
       "file": "tmux/statusbar.tmux",
@@ -1075,6 +1103,14 @@
       "classification": "comment",
       "purpose": "explains why snapshots never fall back into the checkout through the ~/.tmux link",
       "count": 1
+    },
+    {
+      "file": "tmux/resurrect-save",
+      "line": "local tool=\"$HOME/.dotfiles/bin/tmux-pane-scope\"",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "while and after a restore, moves the restored panes out of tmux.service (read-only; moves processes between cgroups)",
+      "count": 2
     },
     {
       "file": "install.py",

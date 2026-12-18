@@ -500,6 +500,7 @@ RESTORE_FILES = (
     "tmux/resurrect.conf",
     "tmux/resurrect-save",
     "tmux/resurrect-ai-session.py",
+    "bin/tmux-pane-scope",
     "systemd/user/tmux.service",
     "systemd/user/tmux-resurrect-autosave.service",
     "systemd/user/tmux-resurrect-autosave.timer",
@@ -543,7 +544,8 @@ class PortableFilesTests(unittest.TestCase):
                 self.assertNotRegex(text.lower(), r"sidebar|workspace restore app")
 
     def test_scripts_are_executable(self):
-        for name in ("tmux/resurrect-save", "tmux/resurrect-ai-session.py"):
+        for name in ("tmux/resurrect-save", "tmux/resurrect-ai-session.py",
+                     "bin/tmux-pane-scope"):
             mode = (REPO_ROOT / name).stat().st_mode
             self.assertTrue(mode & stat.S_IXUSR, name)
 

@@ -9,6 +9,9 @@ UnsetEnvironment=TMUX TMUX_PANE
 # Skip (not fail) when no tmux server with sessions is running.
 ExecCondition=/usr/bin/env tmux has-session
 ExecStart=%h/.dotfiles/tmux/resurrect-save
+# Move new panes out of tmux.service into their own scopes (bin/tmux-pane-scope;
+# skipped until a restore is complete).  "-": a failed sweep never fails the save.
+ExecStartPost=-%h/.dotfiles/bin/tmux-pane-scope sweep
 # 75: the server has not restored "last" yet, so the save was skipped.
 SuccessExitStatus=75
 Nice=10

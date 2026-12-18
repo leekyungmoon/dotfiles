@@ -25,6 +25,9 @@ PC 재부팅이나 예기치 않은 종료 이후에도 터미널 작업환경�
   마지막 저장본을 아직 복구하지 않았으면 저장하지 않는다(아래 "복구 전 저장
   보류"). PC를 끄는 중처럼 systemd가 pane의 프로그램을 멈추고 있을 때도
   저장하지 않는다(아래 "종료 중 저장 보류").
+- 각 pane은 자기 systemd scope에서 실행된다(`bin/tmux-pane-scope`). 그래서
+  pane의 프로그램이 쓰는 메모리가 tmux 서버의 몫으로 잡히지 않는다(아래
+  "pane별 systemd scope").
 - Codex·Claude는 실행 중인 프로세스에서 확인한 대화 ID만 저장하여 해당 대화를
   다시 연다(`tmux/resurrect-ai-session.py`, upstream 공식 post-save hook).
   확인되지 않은 ID는 추측하지 않고, 그 pane은 빈 shell로 복구한다.
@@ -33,13 +36,14 @@ PC 재부팅이나 예기치 않은 종료 이후에도 터미널 작업환경�
 
 | 파일 | 역할 |
 | --- | --- |
-| `tmux/resurrect.conf` | plugin 선언과 옵션, 복구 전후 hook, prefix + C-s 저장 키, `default-command` |
-| `tmux/resurrect-save` | upstream `save.sh`를 lock·hook 검증·복구 전 저장 보류·종료 중 저장 보류와 함께 실행, 복구 전후 hook(`--pre-restore`, `--post-restore`) |
+| `tmux/resurrect.conf` | plugin 선언과 옵션, 복구 전후 hook, pane scope hook, prefix + C-s 저장 키, `default-command` |
+| `tmux/resurrect-save` | upstream `save.sh`를 lock·hook 검증·복구 전 저장 보류·종료 중 저장 보류와 함께 실행, 복구 hook(`--pre-restore`, `--pre-processes`, `--post-restore`) |
 | `tmux/resurrect-ai-session.py` | 저장본의 AI pane 명령을 확인된 resume 명령으로 교체, 칸이 밀린 pane 줄 복원, 종료 중에 AI 대화가 빠진 저장본 폐기 |
+| `bin/tmux-pane-scope` | pane마다 별도 systemd scope로 옮김(tmux 서버와 메모리 계정 분리) |
 | `systemd/user/tmux.service` | 로그인 시 `tmux/tmux-service-start`로 tmux 백그라운드 시작, 종료 시 저장 후 서버 종료 |
 | `tmux/tmux-service-start` | 데스크톱 변수와 X 쿠키를 받은 뒤 tmux 시작(`--sync`: 로그인마다 갱신) |
 | `systemd/user/tmux-gui-env.service` | 로그인마다 살아 있는 tmux의 화면·클립보드 변수 갱신 |
-| `systemd/user/tmux-resurrect-autosave.{service,timer}` | 1분 주기 저장 |
+| `systemd/user/tmux-resurrect-autosave.{service,timer}` | 1분 주기 저장, 저장 뒤 남은 pane을 scope로 옮김 |
 | `manifests/tmux-plugins.json` | TPM과 plugin의 고정 commit |
 
 표의 경로는 저장소 checkout인 `~/.dotfiles` 기준이다. unit 파일은
@@ -79,6 +83,35 @@ manifest의 commit 그대로 받는다.
   `tmux show-environment -g | grep -E 'WAYLAND_DISPLAY|XAUTHORITY'`.
   실제 판정은 Codex pane에서 이미지 `Ctrl+V`.
 - 회귀시험: `tests/integration/test_tmux_service_start.py`.
+
+### pane별 systemd scope
+
+- 문제: tmux는 모든 pane을 서버에서 fork하므로, pane에서 실행한 프로그램이 모두
+  `tmux.service` cgroup에 속한다. 그러면 서버만 스왑에서 보호할 수 없고,
+  메모리가 부족할 때 systemd-oomd가 cgroup 하나로 보고 tmux 전체를 멈춘다.
+- `bin/tmux-pane-scope`는 pane마다 프로세스를 `app-tmuxpanes.slice` 아래의
+  `tmux-pane-<pane 번호>-<pid>.scope`로 옮긴다. `tmux.service`의
+  `MemoryLow=512M`은 이제 서버만 보호한다. 상위 slice에도 `memory.low`가 있어야
+  효과가 있고, 그 설정에는 sudo가 필요하다.
+- 옮기는 시점: 새 창·pane·세션은 만들어진 직후(`resurrect.conf`의 tmux hook)다.
+  복구 때는 tmux-resurrect가 pane을 다 만든 뒤 그 안의 프로그램을 실행하기
+  직전(`resurrect-save --pre-processes`)이다. 이미 할당된 메모리는 함께 옮겨지지
+  않으므로 프로그램이 시작하기 전에 옮긴다. 놓친 것(respawn한 pane, pane을 떠난
+  프로세스)은 복구 직후와 1분 자동 저장 때마다 `sweep`이 옮긴다.
+- hook은 복구가 끝날 때까지 기다린다. 복구가 pane을 만드는 도중에는 옮기지
+  않는다.
+- `tmux.service`가 띄운 서버만 다룬다. 기본 socket을 쓰고, `tmux.service`의
+  cgroup에 있고, 그 unit의 `INVOCATION_ID`를 가진 서버다. pane 안에서 띄운
+  tmux나 시험용 서버는 건드리지 않는다. systemd가 없는 곳(macOS 등)에서는
+  hook을 걸지 않는다.
+- PC를 끌 때 이 scope들이 `tmux.service`와 함께 멈추므로 종료 저장은 보류한다
+  (아래 "종료 중 저장 보류").
+- 확인: `~/.dotfiles/bin/tmux-pane-scope status`의 `managed`와
+  `panes_in_scopes`.
+- 되돌리기: `resurrect.conf`의 pane hook과 `--pre-processes` hook,
+  `tmux-resurrect-autosave.service`의 `ExecStartPost=` sweep을 지운다. 이미 옮긴
+  pane은 그대로 동작하고, tmux를 다시 시작하면 새 pane은 다시 서버 cgroup에
+  남는다.
 
 ### 설계상 선택
 
@@ -167,8 +200,8 @@ tmux set-option -g @tmux-restore-complete on
 ### 종료 중 저장 보류
 
 PC를 끄거나 재부팅하면 systemd 사용자 관리자가 `tmux.service`와 함께 사용자
-세션의 다른 unit도 멈춘다. pane이 별도 systemd scope(`tmux-pane-<번호>-<pid>.scope`)
-에서 실행되면 그 scope들도 함께 멈춘다. 그러면 Codex·Claude는 SIGTERM을 받고
+세션의 다른 unit도 멈춘다. pane은 별도 systemd scope(위 "pane별 systemd
+scope")에서 실행되므로 그 scope들도 함께 멈춘다. 그러면 Codex·Claude는 SIGTERM을 받고
 먼저 끝나고, 그 뒤에 실행되는 종료 저장은 AI 세션이 하나도 없는 상태를 본다. 그
 저장본이 `last`가 되면 다음 로그인에서 창만 복구되고 세션은 다시 열리지 않는다.
 그래서 `resurrect-save`는 다음 경우에 `last`를 바꾸지 않는다.
@@ -230,6 +263,13 @@ PC를 끄거나 재부팅하면 systemd 사용자 관리자가 `tmux.service`와
 systemctl --user status tmux.service tmux-resurrect-autosave.timer
 ```
 
+- pane이 자기 scope에서 실행 중인지 확인(`managed`가 true면 이 서버의 pane을
+  옮긴다):
+
+```sh
+~/.dotfiles/bin/tmux-pane-scope status
+```
+
 - 1분 자동 저장 끄기:
 
 ```sh
@@ -286,6 +326,14 @@ tmux show-environment -g WAYLAND_DISPLAY DISPLAY
     디렉터리가 있는지, 종료 순서와 1분 타이머, 저장 보류(75)가 unit 실패가
     아닌지, tmux.conf와 resurrect.conf가 선언한 plugin이 모두 commit으로
     고정됐는지.
+- `tests/unit/test_tmux_pane_scope.py` (가짜 tmux·systemd·cgroup)
+  - scope 이름이 `resurrect-save`가 종료 때 보는 `tmux-pane-*.scope`와 맞는지
+    (같은 이름이 있어 새 이름으로 다시 만들 때도), `tmux.service`가 띄운 서버만
+    다루는지(socket·cgroup·`INVOCATION_ID` 중 하나라도 다르거나 systemd가 없으면
+    손대지 않음).
+  - 서버 cgroup에 남은 프로세스만 옮기는지, 복구가 끝날 때까지 기다리고
+    `--during-restore`만 예외인지, pane을 떠난 프로세스는 프로세스 트리마다
+    scope 하나인지, `busctl`이 없어도 traceback 없이 실패하는지.
 - `tests/integration/test_tmux_resurrect_integration.py` (고정 commit의 upstream
   TPM·plugin을 임시 디렉터리에 받아 별도 socket의 tmux로 실행.
   `TMUX_TEST_BINARY`로 22.04의 tmux 3.2a 같은 다른 tmux를 고를 수 있다)
@@ -321,6 +369,11 @@ tmux show-environment -g WAYLAND_DISPLAY DISPLAY
   - 타이머 저장도 같은 상황에서, 그리고 저장 도중에 종료가 시작된 경우에
     `last`를 바꾸지 않는지.
   - 사용자가 끝낸 대화는 다음 저장과 평소의 종료 저장에서 빠지는지.
+  - pane scope 연결: `tmux.service`가 띄운 것처럼 꾸민 서버(기본 socket,
+    `INVOCATION_ID`, 가짜 `systemctl show`)에서 새 창·pane·세션이 만들어진 직후
+    scope 요청이 가는지(가짜 `busctl`), 복구 때는 pane을 옮기는 요청이 그 안의
+    가짜 Codex·Claude가 시작하기 전에 가고 배치가 그대로인지, 그렇지 않은
+    서버에서는 요청이 없는지.
   - 로그인용 임시 세션이 복구 전에는 남고, 복구 후에만 정리되는지. 나중의
     수동 복구는 그 세션을 지우지 않는지.
 

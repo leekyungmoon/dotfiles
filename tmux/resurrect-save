@@ -28,8 +28,9 @@
 # The stop hook (tmux.service ExecStop=) is recognised by SERVICE_RESULT, which
 # systemd sets only for ExecStop= and ExecStopPost= commands.
 #
-# `resurrect-save --pre-restore` / `--post-restore` are the restore hooks
-# (resurrect.conf); they bracket every restore, automatic or prefix + C-r.
+# `resurrect-save --pre-restore` / `--pre-processes` / `--post-restore` are
+# restore hooks (resurrect.conf); they bracket every restore, automatic or
+# prefix + C-r.
 set -euo pipefail
 umask 077
 # Keep the caller's PATH first (same tmux as the server); add usual fallbacks.
@@ -118,13 +119,32 @@ teardown_state() {
     esac
 }
 
+# The restored panes exist and tmux-resurrect is about to start their
+# programs (Codex, Claude, editors): move the panes into their own scopes
+# first (bin/tmux-pane-scope), so what those programs allocate is never
+# charged to tmux.service.  The restore waits for this.
+pre_processes() {
+    local tool="$HOME/.dotfiles/bin/tmux-pane-scope"
+    [ -x "$tool" ] || return 0
+    "$tool" sweep --during-restore </dev/null >/dev/null 2>&1 || true
+}
+
+# After the restore, sweep again for programs that started late; the
+# autosave service sweeps every minute after that.
+sweep_panes() {
+    local tool="$HOME/.dotfiles/bin/tmux-pane-scope"
+    [ -x "$tool" ] || return 0
+    ( "$tool" sweep || true; sleep 15; "$tool" sweep || true ) </dev/null >/dev/null 2>&1 &
+}
+
 case ${1:-} in
     --pre-restore) pre_restore; exit 0 ;;
-    --post-restore) post_restore; exit 0 ;;
+    --pre-processes) pre_processes; exit 0 ;;
+    --post-restore) post_restore; sweep_panes; exit 0 ;;
     # For the AI hook: a teardown that began while the save was running.
     --teardown-state) teardown_state; exit 0 ;;
     '') ;;
-    *) printf 'usage: %s [--pre-restore|--post-restore]\n' "$0" >&2; exit 2 ;;
+    *) printf 'usage: %s [--pre-restore|--pre-processes|--post-restore]\n' "$0" >&2; exit 2 ;;
 esac
 
 # Set when systemd runs this as a unit's stop hook (see the header).
