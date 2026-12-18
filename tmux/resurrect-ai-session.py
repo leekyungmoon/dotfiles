@@ -1,5 +1,17 @@
 #!/usr/bin/env python3
-"""Enrich a tmux-resurrect snapshot with proven Codex/Claude resume IDs."""
+"""Enrich a tmux-resurrect snapshot with proven Codex/Claude resume IDs.
+
+Run by tmux-resurrect as its post-save-layout hook, i.e. after the snapshot
+file is written and before "last" is repointed at it.  resurrect-save passes:
+
+  TMUX_RESURRECT_HOOK_OK         marker file that reports this hook's result
+  TMUX_RESURRECT_PREVIOUS        the snapshot "last" points at now
+  TMUX_RESURRECT_KEEP_AI         non-empty: systemd is shutting down
+  TMUX_RESURRECT_TEARDOWN_QUERY  resurrect-save itself (--teardown-state)
+
+A snapshot that lost a Codex/Claude session of the previous one while systemd
+is tearing the workspace down is discarded here (see keep_previous).
+"""
 
 from __future__ import annotations
 
@@ -25,6 +37,10 @@ ROLLOUT_UUID_RE = re.compile(
 )
 SESSION_META_MAX_BYTES = 64 * 1024
 SAFE_OPTION_VALUE_RE = re.compile(r"[A-Za-z0-9_.:@/+\[\]-]{1,128}")
+# Line types tmux-resurrect's save.sh writes.
+ROW_TYPES = {"pane", "window", "state", "grouped_session"}
+# First word of the marker when the previous snapshot was kept instead.
+KEPT_PREVIOUS = "kept-previous"
 
 
 def proc_stat(pid: int) -> tuple[int, int] | None:
@@ -401,9 +417,13 @@ def requoted_command(saved: str, children: Iterable[list[str]]) -> str:
     return shlex.join(argv)
 
 
-def live_panes() -> dict[tuple[str, str, str], int]:
+def live_pane_table() -> dict[tuple[str, str, str], dict[str, object]]:
+    """Every live pane by (session, window index, pane index)."""
+    names = ("pid", "active", "command", "path", "title")
     pane_format = "\t".join((
         "#{session_name}", "#{window_index}", "#{pane_index}", "#{pane_pid}",
+        "#{pane_active}", "#{pane_current_command}", "#{pane_current_path}",
+        "#{pane_title}",  # last: a title may hold anything, even a tab
     ))
     completed = subprocess.run(
         ["tmux", "list-panes", "-a", "-F", pane_format],
@@ -412,16 +432,55 @@ def live_panes() -> dict[tuple[str, str, str], int]:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    result: dict[tuple[str, str, str], int] = {}
-    for line in completed.stdout.splitlines():
-        fields = line.split("\t")
-        if len(fields) != 4:
+    result: dict[tuple[str, str, str], dict[str, object]] = {}
+    for line in completed.stdout.split("\n"):
+        if not line:
+            continue
+        fields = line.split("\t", 3 + len(names) - 1)
+        if len(fields) != 3 + len(names) or not fields[3].isdigit():
             raise RuntimeError("unexpected tmux list-panes row")
-        key = tuple(fields[:3])
+        key = (fields[0], fields[1], fields[2])
         if key in result:
             raise RuntimeError(f"duplicate live pane key: {key!r}")
-        result[key] = int(fields[3])
+        pane: dict[str, object] = dict(zip(names, fields[3:]))
+        pane["pid"] = int(fields[3])
+        result[key] = pane
     return result
+
+
+def live_panes() -> dict[tuple[str, str, str], int]:
+    """The pid of every live pane by (session, window index, pane index)."""
+    return {key: int(pane["pid"]) for key, pane in live_pane_table().items()}
+
+
+def shifted(fields: list[str]) -> bool:
+    """Whether save.sh wrote this pane row with its fields out of place.
+
+    save.sh reads tmux's output with `IFS=$'\\t' read`, and bash merges an
+    empty field into its neighbour when IFS is whitespace, as a tab is.  With
+    an empty pane title every field after it moves one place left: the
+    directory lands in the title, the pane's active flag in the directory,
+    and so on.  restore.sh then opens the pane in $HOME and loses its
+    command.  The fields before the title, the pane's key among them, are
+    still right.
+    """
+    return len(fields) != 11 or not fields[7].startswith(":")
+
+
+def rebuilt_row(
+    fields: list[str], pane: dict[str, object], children: list[list[str]]
+) -> list[str]:
+    """The pane row save.sh meant to write, from the live pane."""
+    path = str(pane["path"])
+    # Never empty again, or restore.sh's own `read` shifts the row.
+    title = re.sub(r"[\t\n]", " ", str(pane["title"])) or Path(path).name or "-"
+    # save.sh writes `echo $dir | sed 's/ /\\ /'`: the words joined by single
+    # spaces, the first space escaped.
+    directory = " ".join(path.split()).replace(" ", "\\ ", 1)
+    # save.sh's ps strategy: the command line of the pane's child process.
+    full = " ".join(children[0]) if len(children) == 1 else ""
+    return fields[:6] + [title, ":" + directory, str(pane["active"]),
+                         str(pane["command"]), ":" + full]
 
 
 def enrich_state(
@@ -429,6 +488,7 @@ def enrich_state(
     panes: dict[tuple[str, str, str], int],
     identity: Callable[[int], list[str] | None] | None = None,
     commands: Callable[[int], list[list[str]]] | None = None,
+    details: dict[tuple[str, str, str], dict[str, object]] | None = None,
 ) -> list[str]:
     identity = identity or ai_resume_command
     commands = commands or child_commands
@@ -438,10 +498,14 @@ def enrich_state(
         ending = "\n" if line.endswith("\n") else ""
         body = line[:-1] if ending else line
         fields = body.split("\t")
-        if not fields or fields[0] != "pane":
-            result.append(line)
+        if fields[0] != "pane":
+            # Anything but save.sh's own rows is the rest of a full command
+            # that ran over several lines (its ps strategy found more than
+            # one process); restore.sh would misread it.
+            if fields[0] in ROW_TYPES:
+                result.append(line)
             continue
-        if len(fields) != 11:
+        if len(fields) < 6:
             raise RuntimeError("unexpected tmux-resurrect pane row")
         key = (fields[1], fields[2], fields[5])
         if key in seen:
@@ -449,6 +513,10 @@ def enrich_state(
         seen.add(key)
         if key not in panes:
             raise RuntimeError(f"snapshot pane is not live: {key!r}")
+        if shifted(fields):
+            if details is None or key not in details:
+                raise RuntimeError("unexpected tmux-resurrect pane row")
+            fields = rebuilt_row(fields, details[key], commands(panes[key]))
         command = identity(panes[key])
         if command is not None:
             fields[10] = ":" + (shlex.join(command) if command else "")
@@ -470,16 +538,73 @@ def saved_command_is_ai(full_command: str) -> bool:
     ))
 
 
-def atomic_write(path: Path, content: str) -> None:
+def ai_session_ids(lines: Iterable[str]) -> set[str]:
+    """Conversation IDs of the Codex/Claude resume commands in a snapshot."""
+    found: set[str] = set()
+    for line in lines:
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) == 11 and fields[0] == "pane" and saved_command_is_ai(fields[10]):
+            found.update(value.lower() for value in UUID_RE.findall(fields[10]))
+    return found
+
+
+def teardown_in_progress() -> bool:
+    """Whether systemd began stopping the panes or the session during this save.
+
+    resurrect-save checked before the save started; this asks again, only
+    when a session of the previous snapshot is missing, because a shutdown may
+    begin while the save is running.
+    """
+    script = os.environ.get("TMUX_RESURRECT_TEARDOWN_QUERY")
+    if not script:
+        return False
+    try:
+        completed = subprocess.run(
+            [script, "--teardown-state"], text=True, timeout=15,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.stdout.strip() in {"panes", "stopping"}
+
+
+def keep_previous(enriched: Iterable[str]) -> tuple[bytes, list[str]] | None:
+    """The previous snapshot's bytes when it must stay "last", else None.
+
+    At shutdown systemd stops Codex and Claude before (or while) the stop
+    hook's save runs, so the new snapshot holds idle shells where sessions
+    were.  It may not replace the snapshot that still names them.  Outside a
+    teardown a missing session was ended by the user and is dropped as usual.
+    """
+    previous_value = os.environ.get("TMUX_RESURRECT_PREVIOUS")
+    if not previous_value:
+        return None
+    try:
+        previous = Path(previous_value).read_bytes()
+    except OSError:
+        return None
+    lost = sorted(
+        ai_session_ids(previous.decode("utf-8", errors="replace").splitlines())
+        - ai_session_ids(enriched)
+    )
+    if not lost:
+        return None
+    if not os.environ.get("TMUX_RESURRECT_KEEP_AI") and not teardown_in_progress():
+        return None
+    return previous, lost
+
+
+def atomic_write(path: Path, content: str | bytes) -> None:
+    data = content.encode("utf-8") if isinstance(content, str) else content
     temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent,
+            mode="wb", dir=path.parent,
             prefix=f".{path.name}.", delete=False,
         ) as stream:
             temporary = Path(stream.name)
             os.fchmod(stream.fileno(), 0o600)
-            stream.write(content)
+            stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
@@ -494,7 +619,18 @@ def run(state_path: Path) -> None:
     marker = Path(marker_value) if marker_value else Path(str(state_path) + ".ai-ok")
     marker.unlink(missing_ok=True)
     lines = state_path.read_text(encoding="utf-8").splitlines(keepends=True)
-    enriched = enrich_state(lines, live_panes())
+    table = live_pane_table()
+    enriched = enrich_state(
+        lines, {key: int(pane["pid"]) for key, pane in table.items()}, details=table,
+    )
+    kept = keep_previous(enriched)
+    if kept is not None:
+        # Byte for byte the snapshot "last" already points at: upstream then
+        # finds nothing changed, deletes this file and leaves "last" alone.
+        previous, lost = kept
+        atomic_write(state_path, previous)
+        atomic_write(marker, f"{KEPT_PREVIOUS} {' '.join(lost)}\n")
+        return
     atomic_write(state_path, "".join(enriched))
     atomic_write(marker, state_path.name + "\n")
 

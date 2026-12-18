@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Measure whether automatic tmux-resurrect saves make the tmux server slow.
+
+Typing in a pane is slow when the tmux server is: every key goes through its
+single thread.  This probe asks the running server a trivial question
+(`tmux display-message -p`) at a fixed rate and times each round trip, then
+splits the samples by whether tmux-resurrect-autosave.service was running
+(start and end of each run come from the user journal).
+
+  tmux-save-latency                 measure until 10 saves have finished
+  tmux-save-latency --saves 3       fewer saves
+  tmux-save-latency --csv FILE      also write every sample
+
+The probe only reads from the server; it changes no tmux state.
+
+A save passes when the round trip during saves has p99 <= 50 ms and
+max <= 200 ms, or when both are within 1.5 times what the server shows
+between saves.  The exit status is 0 for a pass, 1 otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+P99_MS = 50.0
+MAX_MS = 200.0
+RELATIVE = 1.5
+
+
+def percentile(values: list[float], share: float) -> float:
+    """Nearest-rank percentile of an unsorted list (0 for an empty one)."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, math.ceil(share * len(ordered)) - 1))]
+
+
+def summary(values: list[float]) -> dict[str, float]:
+    return {
+        "n": len(values),
+        "p50": percentile(values, 0.50), "p95": percentile(values, 0.95),
+        "p99": percentile(values, 0.99), "max": max(values, default=0.0),
+    }
+
+
+def save_windows(entries: list[dict], unit: str) -> list[tuple[float, float, str]]:
+    """(start, end, result) of every run of `unit` in the journal entries.
+
+    A run without its end (still running, or its start is older than the
+    entries) gets math.inf or -math.inf on that side and the result "".
+    """
+    windows = []
+    started: float | None = None
+    for entry in entries:
+        if entry.get("USER_UNIT") != unit or entry.get("JOB_TYPE") != "start":
+            continue
+        try:
+            stamp = int(entry["__REALTIME_TIMESTAMP"]) / 1e6
+        except (KeyError, ValueError):
+            continue
+        result = entry.get("JOB_RESULT")
+        if result is None:
+            if started is not None:
+                windows.append((started, stamp, ""))
+            started = stamp
+        else:
+            windows.append((-math.inf if started is None else started, stamp, str(result)))
+            started = None
+    if started is not None:
+        windows.append((started, math.inf, ""))
+    return windows
+
+
+def split(samples: list[tuple[float, float]], windows, first: float, last: float,
+          margin: float = 0.25):
+    """Samples taken during a save, and samples taken between saves.
+
+    "During" uses only the saves the probe saw from beginning to end.
+    "Between" leaves out every sample within `margin` seconds of any save,
+    complete or not, so a save that was running when the probe started
+    cannot pass for quiet time.
+    """
+    complete = [w for w in windows if w[0] >= first and w[1] <= last]
+    during: list[float] = []
+    per_save: list[dict] = []
+    for start, end, result in complete:
+        values = [ms for stamp, ms in samples if start <= stamp <= end]
+        during.extend(values)
+        per_save.append({
+            "start": start, "seconds": end - start, "result": result,
+            **summary(values),
+        })
+    between = [
+        ms for stamp, ms in samples
+        if not any(start - margin <= stamp <= end + margin for start, end, _ in windows)
+    ]
+    return during, between, per_save
+
+
+def verdict(during: dict[str, float], between: dict[str, float]) -> tuple[bool, str]:
+    if during["n"] == 0:
+        return False, "no sample was taken during a save"
+    if during["p99"] <= P99_MS and during["max"] <= MAX_MS:
+        return True, f"within the absolute limits (p99 <= {P99_MS:g} ms, max <= {MAX_MS:g} ms)"
+    if (between["n"] and during["p99"] <= RELATIVE * between["p99"]
+            and during["max"] <= RELATIVE * between["max"]):
+        return True, f"within the relative limit ({RELATIVE:g}x the time between saves)"
+    return False, "over the limits"
+
+
+def journal(unit: str, since: float) -> list[dict]:
+    completed = subprocess.run(
+        ["journalctl", "--user", "-u", unit, "-o", "json", "--no-pager",
+         "--since", f"@{int(since)}"],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    entries = []
+    for line in completed.stdout.splitlines():
+        try:
+            entries.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return entries
+
+
+def memory() -> str:
+    values = {}
+    with open("/proc/meminfo", encoding="ascii") as stream:
+        for line in stream:
+            name, _, rest = line.partition(":")
+            values[name] = int(rest.split()[0]) / 1048576
+    return (f"MemAvailable {values.get('MemAvailable', 0):.1f}GB, "
+            f"swap used {values.get('SwapTotal', 0) - values.get('SwapFree', 0):.1f}GB")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--saves", type=int, default=10,
+                        help="complete saves to observe (default 10)")
+    parser.add_argument("--interval-ms", type=float, default=25.0,
+                        help="time between probes (default 25)")
+    parser.add_argument("--unit", default="tmux-resurrect-autosave.service")
+    parser.add_argument("--max-minutes", type=float, default=30.0,
+                        help="give up after this long (default 30)")
+    parser.add_argument("--csv", metavar="FILE", help="write epoch,ms per sample")
+    args = parser.parse_args()
+
+    binary = shutil.which("tmux")
+    if binary is None:
+        parser.error("tmux not found")
+    probe = [binary, "display-message", "-p", ""]
+    if subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        parser.error("no tmux server answers")
+    panes = subprocess.run(
+        [binary, "list-panes", "-a", "-F", "x"], text=True, stdout=subprocess.PIPE,
+    ).stdout.count("x")
+    print(f"tmux server: {panes} panes, {memory()}, load {os.getloadavg()[0]:.1f}")
+    print(f"probe: a `tmux display-message -p` round trip every {args.interval_ms:g} ms "
+          f"until {args.saves} saves have finished", flush=True)
+
+    interval = args.interval_ms / 1000
+    samples: list[tuple[float, float]] = []
+    first = time.time()
+    deadline = first + args.max_minutes * 60
+    next_probe = time.monotonic()
+    next_check = first + 20
+    windows: list[tuple[float, float, str]] = []
+    while True:
+        now = time.monotonic()
+        if now < next_probe:
+            time.sleep(next_probe - now)
+        # After a stall, do not fire the missed probes in a burst.
+        next_probe = max(next_probe + interval, time.monotonic())
+        stamp = time.time()
+        began = time.perf_counter()
+        subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        samples.append((stamp, (time.perf_counter() - began) * 1000))
+        if stamp >= next_check:
+            next_check = stamp + 10
+            windows = save_windows(journal(args.unit, first - 120), args.unit)
+            done = [w for w in windows if w[0] >= first and w[1] < math.inf]
+            if len(done) >= args.saves or stamp >= deadline:
+                break
+    # A few more seconds, so the last save is followed by time between saves.
+    end_extra = time.time() + 5
+    while time.time() < end_extra:
+        stamp = time.time()
+        began = time.perf_counter()
+        subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        samples.append((stamp, (time.perf_counter() - began) * 1000))
+        time.sleep(interval)
+    last = time.time()
+
+    windows = save_windows(journal(args.unit, first - 120), args.unit)
+    during, between, per_save = split(samples, windows, first, last)
+    during_stats, between_stats = summary(during), summary(between)
+    if args.csv:
+        with open(args.csv, "w", encoding="ascii") as stream:
+            stream.writelines(f"{stamp:.3f},{ms:.3f}\n" for stamp, ms in samples)
+
+    print(f"\nmeasured {last - first:.0f} s, {len(samples)} samples, {memory()}, "
+          f"load {os.getloadavg()[0]:.1f}")
+    print(f"{'window':<10}{'samples':>8}{'p50':>9}{'p95':>9}{'p99':>9}{'max':>9}  (ms)")
+    for name, stats in (("saving", during_stats), ("between", between_stats)):
+        print(f"{name:<10}{stats['n']:>8}{stats['p50']:>9.1f}{stats['p95']:>9.1f}"
+              f"{stats['p99']:>9.1f}{stats['max']:>9.1f}")
+    print(f"\nper save ({len(per_save)}):")
+    for item in per_save:
+        clock = time.strftime("%H:%M:%S", time.localtime(item["start"]))
+        print(f"  {clock} {item['seconds']:5.1f}s {item['result']:<7} "
+              f"samples {item['n']:>4}  p99 {item['p99']:6.1f}  max {item['max']:6.1f}")
+    passed, why = verdict(during_stats, between_stats)
+    enough = len(per_save) >= args.saves
+    print(f"\nRESULT: {'PASS' if passed and enough else 'FAIL'} - {why}"
+          + ("" if enough else f" (only {len(per_save)} saves seen)"))
+    return 0 if passed and enough else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

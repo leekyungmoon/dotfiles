@@ -3,8 +3,9 @@
 Isolation: every tmux server here is private (-S <socket in a temp dir>), the
 inherited TMUX/TMUX_PANE are dropped, and the environment is rebuilt from
 scratch with a temporary HOME/XDG tree.  Upstream scripts and the hooks call a
-bare `tmux`; they reach only the private server through the TMUX variable set
-below (TMUX_TMPDIR also points into the temp dir).  `claude`, `codex`,
+bare `tmux`; the `tmux` on their PATH is a wrapper that adds -S <private
+socket> to every call, and the TMUX variable set below names the same socket
+(TMUX_TMPDIR also points into the temp dir).  `claude`, `codex`,
 `systemctl` and continuum's view of `ps -u` are fakes on PATH, so no real AI
 session, user manager or live tmux server is touched or counted.  The pinned
 plugins are cloned read-only from GitHub; the tests skip when that is
@@ -21,6 +22,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -44,14 +46,50 @@ SKIPPED = 75
 
 FAKE_AI = """#!/bin/bash
 printf '%s\\n' "$(basename "$0") $*" >> "$HOME/ai-trace"
+printf '%s ai %s\\n' "$(date +%s.%N)" "$(basename "$0") $*" >> "$HOME/timeline"
 exec -a "$0" python3 -c 'import time; time.sleep(600)' "$@"
 """
+# What the user manager would be asked to do (bin/tmux-pane-scope); nothing
+# is moved.
+FAKE_BUSCTL = """#!/bin/sh
+printf '%s busctl %s\\n' "$(date +%s.%N)" "$*" >> "$HOME/timeline"
+"""
+# Files in $HOME steer what the fake user manager reports:
+#   systemctl-enabled         is-enabled succeeds
+#   systemctl-broken          the teardown queries fail (manager unreachable)
+#   systemctl-panes-stopping  a tmux-pane-*.scope is being stopped
+#   systemctl-manager-state   is-system-running prints the first line, and
+#                             drops it while more lines follow
+#   systemctl-show            what `systemctl show` prints (tmux.service's
+#                             ControlGroup and InvocationID); none: fails
 FAKE_SYSTEMCTL = """#!/bin/sh
 printf '%s\\n' "$*" >> "$HOME/systemctl.log"
 case "$*" in
     *is-enabled*) [ -e "$HOME/systemctl-enabled" ] ;;
+    *list-units*deactivating*tmux-pane-\\*.scope*)
+        [ ! -e "$HOME/systemctl-broken" ] || exit 1
+        [ ! -e "$HOME/systemctl-panes-stopping" ] ||
+            echo 'tmux-pane-1-1.scope loaded deactivating stop-sigterm stop tmux pane %1' ;;
+    *is-system-running*)
+        [ ! -e "$HOME/systemctl-broken" ] || exit 1
+        states="$HOME/systemctl-manager-state"
+        state=running
+        if [ -s "$states" ]; then
+            state=$(head -n 1 "$states")
+            [ "$(wc -l < "$states")" -le 1 ] || sed -i 1d "$states"
+        fi
+        echo "$state"
+        [ "$state" = running ] ;;
+    *" show "*)
+        [ -s "$HOME/systemctl-show" ] || exit 1
+        cat "$HOME/systemctl-show" ;;
     *) exit 0 ;;
 esac
+"""
+# Scripts under test call a bare `tmux`: every such call names the private
+# socket explicitly, whatever TMUX says.
+TMUX_ON_PATH = """#!/bin/sh
+exec {binary} -S {socket} "$@"
 """
 # continuum skips auto-restore when `ps -u <uid>` shows another tmux server;
 # show it only this test's processes (those naming the private socket).
@@ -136,10 +174,13 @@ class PinnedPlugins(unittest.TestCase):
 
     # shared helpers ----------------------------------------------------------
 
+    # A server tmux.service started listens on the default socket.
+    SOCKET_NAME = "socket"
+
     def make_tree(self, data: Path) -> None:
         root = Path(self.tmp.name)
         self.root = root
-        self.socket = str(root / "socket")
+        self.socket = str(root / self.SOCKET_NAME)
         self.data = data
         self.config = self.home / ".config"
         self.bin = root / "bin"
@@ -152,10 +193,13 @@ class PinnedPlugins(unittest.TestCase):
         (self.home / ".tmux").symlink_to(TMUX_DIR)
         (self.data / "tmux/plugins").symlink_to(self.plugin_dir)
         self.state = self.data / "tmux/resurrect"
-        (self.bin / "tmux").symlink_to(self.tmux_binary)
+        write_executable(self.bin / "tmux", TMUX_ON_PATH.format(
+            binary=shlex.quote(self.tmux_binary), socket=shlex.quote(self.socket),
+        ))
         write_executable(self.bin / "claude", FAKE_AI)
         write_executable(self.bin / "codex", FAKE_AI)
         write_executable(self.bin / "systemctl", FAKE_SYSTEMCTL)
+        write_executable(self.bin / "busctl", FAKE_BUSCTL)
         write_executable(self.bin / "ps", FAKE_PS.format(
             real=shlex.quote(shutil.which("ps") or "/bin/ps"),
             socket=shlex.quote(self.socket),
@@ -212,8 +256,72 @@ class PinnedPlugins(unittest.TestCase):
     def snapshot_target(self):
         return os.readlink(self.state / "last")
 
+    def stop_hook(self, check=True):
+        """tmux.service's saving ExecStop= line, the way systemd runs it."""
+        text = (REPO_ROOT / "systemd/user/tmux.service").read_text(encoding="utf-8")
+        match = re.search(r"^ExecStop=-?(\S*resurrect-save.*)$", text, re.MULTILINE)
+        assert match is not None
+        argv = shlex.split(match.group(1).replace("%h", str(self.home)))
+        # systemd passes SERVICE_RESULT to ExecStop= commands, and only to them.
+        return self.run_command(
+            argv, check=check, env=dict(self.env, SERVICE_RESULT="success")
+        )
 
-class ResurrectIntegration(PinnedPlugins):
+    def ai_processes(self, target):
+        """(pid, kind, argv) of the fake Codex/Claude processes below a pane."""
+        root = int(self.tmux("display-message", "-p", "-t", target, "#{pane_pid}"))
+        parents, argvs = {}, {}
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                stat_text = Path(f"/proc/{entry}/stat").read_text()
+                argv = Path(f"/proc/{entry}/cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            parents[int(entry)] = int(stat_text[stat_text.rfind(")") + 2:].split()[1])
+            argvs[int(entry)] = [item.decode(errors="replace") for item in argv if item]
+        found = []
+        for pid, argv in argvs.items():
+            kind = Path(argv[0]).name if argv else ""
+            ancestor = pid
+            while ancestor not in (0, 1, root) and ancestor in parents:
+                ancestor = parents[ancestor]
+            if ancestor == root and pid != root and kind in ("claude", "codex"):
+                found.append((pid, kind, argv))
+        return found
+
+    def pane_ai(self, target):
+        """What a pane is running: [(kind, resume ID or None)]."""
+        result = []
+        for _, kind, argv in self.ai_processes(target):
+            ids = [arg for arg in argv if re.fullmatch(r"[0-9a-f-]{36}", arg)]
+            result.append((kind, ids[0] if ids else None))
+        return result
+
+    def end_ai(self, *targets):
+        """SIGTERM the AI processes in these panes; their shells stay."""
+        for target in targets:
+            for pid, _, _ in self.ai_processes(target):
+                os.kill(pid, signal.SIGTERM)
+        self.wait_until(
+            lambda: not any(self.ai_processes(target) for target in targets),
+            "the AI processes to exit",
+        )
+
+    def saved_commands(self):
+        """Saved full command of every pane in "last", by (session, window)."""
+        return {
+            (fields[1], fields[2]): fields[10]
+            for fields in (
+                line.split("\t")
+                for line in (self.state / "last").read_text().splitlines()
+            )
+            if fields[0] == "pane"
+        }
+
+
+class ResurrectServer(PinnedPlugins):
     """resurrect.conf alone in a server with a fixed test shell."""
 
     def setUp(self) -> None:
@@ -235,8 +343,12 @@ class ResurrectIntegration(PinnedPlugins):
             "XDG_CACHE_HOME": str(root / "cache"),
             "TMUX_TMPDIR": str(root),
             "TMUX": f"{self.socket},0,0",
+            **self.server_environment(),
         }
         self.bootstrap()
+
+    def server_environment(self):
+        return {}
 
     def tearDown(self) -> None:
         self.tmux("kill-server", check=False)
@@ -299,7 +411,10 @@ class ResurrectIntegration(PinnedPlugins):
         time.sleep(0.2)
         self.bootstrap()
 
-    # tests -----------------------------------------------------------------
+
+
+class ResurrectIntegration(ResurrectServer):
+    """Saving and restoring through this repo's hooks."""
 
     def test_config_resolves_portable_paths_and_keeps_wrapper_binding(self):
         self.assertEqual(self.option("@resurrect-dir"), str(self.state))
@@ -544,6 +659,320 @@ class ResurrectIntegration(PinnedPlugins):
         self.save()
         self.assertNotEqual(self.snapshot_target(), target)
 
+    def test_pane_without_a_title_comes_back_in_its_directory(self):
+        # save.sh splits each pane row on tabs with `read`, which merges an
+        # empty field away: a pane whose title was empty came back in $HOME.
+        self.fixture()
+        self.tmux("select-pane", "-t", "shell:1.2", "-T", "")
+        self.assertEqual(
+            self.tmux("display-message", "-p", "-t", "shell:1.2", "#{pane_title}"), ""
+        )
+        expected = self.panes()
+        self.save()
+        for line in (self.state / "last").read_text().splitlines():
+            fields = line.split("\t")
+            if fields[0] == "pane":
+                self.assertEqual(len(fields), 11, line)
+                self.assertTrue(fields[7].startswith(":"), line)
+                self.assertTrue(all(fields), line)
+        self.restart_server()
+        self.restore()
+        self.tmux("kill-session", "-t", "bootstrap")
+        self.assertEqual(self.panes(), expected)
+
+    # A save may never record a workspace that systemd is tearing down -------
+
+    def assert_teardown_keeps_last_and_restore_resumes_ai(self, *flags):
+        """Codex and Claude end first (systemd stopped their pane scopes),
+        then tmux.service's stop hook saves; `flags` is what systemd reports.
+        """
+        self.fixture(with_ai=True)
+        self.save()
+        target = self.snapshot_target()
+        data = (self.state / "last").read_bytes()
+        commands = self.saved_commands()
+        self.assertEqual(commands[("ai", "1")], f":{self.bin}/claude --resume {ID_A}")
+        self.assertEqual(commands[("ai", "2")], f":codex resume {ID_B}")
+
+        self.end_ai("ai:1.1", "ai:2.1", "ai:3.1")
+        for name, text in flags:
+            (self.home / name).write_text(text)
+        time.sleep(1.1)  # a new one-second snapshot name
+        stopped = self.stop_hook(check=False)
+        # "last" still names the snapshot that holds the resume commands.
+        self.assertEqual(self.snapshot_target(), target, stopped.stderr)
+        self.assertEqual((self.state / "last").read_bytes(), data)
+        self.assertEqual(self.saved_commands(), commands)
+        # A skipped save is not a failed stop.
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertIn("previous snapshot kept", stopped.stderr)
+        # Nothing but the kept snapshot is left behind.
+        self.assertEqual(
+            [path.name for path in self.state.glob("tmux_resurrect_*.txt")], [target]
+        )
+
+        # The next login: a new server restores "last" and every pane runs its
+        # session again.
+        for name, _ in flags:
+            (self.home / name).unlink()
+        self.restart_server()
+        (self.home / "ai-trace").unlink()
+        self.restore()
+        self.assertEqual(sorted(self.wait_for_trace(2)), sorted([
+            f"claude --resume {ID_A}", f"codex resume {ID_B}",
+        ]))
+        self.assertEqual(self.pane_ai("ai:1.1"), [("claude", ID_A)])
+        self.assertEqual(self.pane_ai("ai:2.1"), [("codex", ID_B)])
+        self.assertEqual(self.pane_ai("ai:3.1"), [])
+        # The check to run after a reboot agrees.
+        self.write_transcripts()
+        checked = self.recover().stdout
+        self.assertIn(f"it restored {target}", checked)
+        self.assertIn("RESULT: PASS", checked)
+        self.assertEqual(sorted(self.rows(checked)), sorted([ID_A, ID_B]))
+        for line in self.rows(checked).values():
+            self.assertTrue(line.endswith("running"), line)
+
+    def test_stop_hook_while_pane_scopes_are_stopped_keeps_last(self):
+        # The observed failure: every pane scope is "deactivating" (the
+        # shells ignore SIGTERM) while the stop hook runs.
+        self.assert_teardown_keeps_last_and_restore_resumes_ai(
+            ("systemctl-panes-stopping", "")
+        )
+
+    def test_stop_hook_while_the_manager_is_stopping_keeps_last(self):
+        # No pane scope left to see, but the user manager is shutting down.
+        self.assert_teardown_keeps_last_and_restore_resumes_ai(
+            ("systemctl-manager-state", "stopping\n")
+        )
+
+    def test_stop_hook_that_cannot_ask_systemd_keeps_last(self):
+        self.assert_teardown_keeps_last_and_restore_resumes_ai(
+            ("systemctl-broken", "")
+        )
+
+    def test_timer_save_during_a_teardown_keeps_last(self):
+        self.fixture(with_ai=True)
+        self.save()
+        target = self.snapshot_target()
+        data = (self.state / "last").read_bytes()
+        self.end_ai("ai:1.1", "ai:2.1", "ai:3.1")
+        for name, text, message in (
+            ("systemctl-panes-stopping", "", "stopping the tmux panes"),
+            # "running" when the save starts, "stopping" when the hook finds
+            # the sessions gone: a shutdown that begins during the save.
+            ("systemctl-manager-state", "running\nstopping\n", "snapshot discarded"),
+            ("systemctl-manager-state", "stopping\n", "snapshot discarded"),
+        ):
+            with self.subTest(flag=name, text=text):
+                (self.home / name).write_text(text)
+                time.sleep(1.1)
+                skipped = self.save(check=False)
+                (self.home / name).unlink()
+                self.assertEqual(self.snapshot_target(), target, skipped.stderr)
+                self.assertEqual((self.state / "last").read_bytes(), data)
+                self.assertEqual(skipped.returncode, SKIPPED, skipped.stderr)
+                self.assertIn(message, skipped.stderr)
+
+    def test_session_ended_by_the_user_is_dropped_by_the_next_save(self):
+        # Outside a teardown a missing session was ended on purpose: it must
+        # not come back at the next login.
+        self.fixture(with_ai=True)
+        self.save()
+        target = self.snapshot_target()
+        self.end_ai("ai:1.1")
+        time.sleep(1.1)
+        self.save()
+        self.assertNotEqual(self.snapshot_target(), target)
+        commands = self.saved_commands()
+        self.assertEqual(commands[("ai", "1")], ":")
+        self.assertEqual(commands[("ai", "2")], f":codex resume {ID_B}")
+
+        # `systemctl --user stop tmux.service` on a running system: the panes
+        # are not being stopped, so the stop hook saves what is there.
+        target = self.snapshot_target()
+        self.end_ai("ai:2.1")
+        time.sleep(1.1)
+        self.stop_hook()
+        self.assertNotEqual(self.snapshot_target(), target)
+        self.assertEqual(self.saved_commands()[("ai", "2")], ":")
+
+    @unittest.skipUnless(os.path.isdir("/run/systemd/system"),
+                         "the pane hooks are set only where systemd runs")
+    def test_panes_stay_put_unless_tmux_service_started_the_server(self):
+        # The pane hooks run here too (resurrect.conf), but this server has
+        # neither the default socket nor tmux.service's INVOCATION_ID.
+        self.assertIn("tmux-pane-scope", self.tmux("show-hooks", "-g", "after-new-window"))
+        self.fixture()
+        self.save()
+        self.tmux("new-window", "-d", "-t", "weekly:5")
+        self.tmux("split-window", "-d", "-t", "weekly:5")
+        swept = self.run_command([REPO_ROOT / "bin/tmux-pane-scope", "sweep"])
+        self.assertIn("not the tmux server tmux.service started", swept.stdout)
+        time.sleep(1.0)
+        self.assertFalse((self.home / "timeline").exists() and "busctl" in
+                         (self.home / "timeline").read_text())
+
+    # resurrect-ai-recover ----------------------------------------------------
+
+    PROMPT = r"bash-[\d.]+\$"  # the test shell's empty prompt
+
+    def recover(self, *args, check=True):
+        return self.run_command([
+            TMUX_DIR / "resurrect-ai-recover", "--prompt-regex", self.PROMPT,
+            "--wait", "15", "--settle", "1", *args,
+        ], check=check)
+
+    def write_transcripts(self):
+        projects = self.home / ".claude/projects/-work-alpha"
+        projects.mkdir(parents=True, exist_ok=True)
+        (projects / f"{ID_A}.jsonl").write_text("{}\n")
+        day = self.home / ".codex/sessions/2026/01/01"
+        day.mkdir(parents=True, exist_ok=True)
+        (day / f"rollout-2026-01-01T00-00-00-{ID_B}.jsonl").write_text(json.dumps({
+            "type": "session_meta",
+            "payload": {"id": ID_B, "thread_source": "user",
+                        "cwd": str(self.work / "beta")},
+        }) + "\n")
+
+    def lose_ai_in_a_shutdown_save(self):
+        """What a shutdown left before resurrect-save learned to skip it:
+        "last" names idle shells, the snapshot before it the sessions."""
+        self.fixture(with_ai=True)
+        self.save()
+        evidence = self.snapshot_target()
+        self.write_transcripts()
+        self.end_ai("ai:1.1", "ai:2.1", "ai:3.1")
+        time.sleep(1.1)
+        self.save()
+        self.assertEqual(self.saved_commands()[("ai", "1")], ":")
+        (self.home / "ai-trace").unlink()
+        return evidence
+
+    def rows(self, output):
+        """Table rows of resurrect-ai-recover by conversation ID."""
+        return {
+            line.split()[4]: line for line in output.splitlines()
+            if re.search(r"\s(claude|codex)\s+[0-9a-f-]{36}\s", line)
+        }
+
+    def test_recover_lists_then_starts_the_sessions_of_a_snapshot(self):
+        evidence = self.lose_ai_in_a_shutdown_save()
+        listed = self.recover("--snapshot", evidence, check=False)
+        self.assertEqual(listed.returncode, 1, listed.stdout)
+        rows = self.rows(listed.stdout)
+        self.assertEqual(sorted(rows), sorted([ID_A, ID_B]))
+        for conversation, line in rows.items():
+            with self.subTest(conversation=conversation):
+                self.assertIn(evidence.removeprefix("tmux_resurrect_").removesuffix(".txt"), line)
+                self.assertTrue(line.endswith("missing"), line)
+        time.sleep(0.5)
+        self.assertEqual(self.trace(), [])  # listing typed nothing
+
+        applied = self.recover("--snapshot", evidence, "--apply")
+        for line in self.rows(applied.stdout).values():
+            self.assertTrue(line.endswith("started"), line)
+        self.assertIn("RESULT: PASS", applied.stdout)
+        self.assertEqual(sorted(self.trace()), sorted([
+            f"claude --resume {ID_A}", f"codex resume {ID_B}",
+        ]))
+        self.assertEqual(self.pane_ai("ai:1.1"), [("claude", ID_A)])
+        self.assertEqual(self.pane_ai("ai:2.1"), [("codex", ID_B)])
+
+        # Running now: a second run starts nothing twice.
+        again = self.rows(self.recover("--snapshot", evidence, "--apply").stdout)
+        self.assertTrue(again[ID_A].endswith("running"), again[ID_A])
+        self.assertTrue(again[ID_B].endswith("running"), again[ID_B])
+        self.assertEqual(len(self.trace()), 2)
+
+    def test_recover_never_types_into_a_pane_that_is_not_an_idle_shell(self):
+        evidence = self.lose_ai_in_a_shutdown_save()
+
+        def refused(conversation, reason, *args):
+            # Listing gives the same verdict as --apply and starts nothing in
+            # the other pane, which the next step still needs idle.
+            output = self.recover("--snapshot", evidence, *args, check=False).stdout
+            line = self.rows(output)[conversation]
+            self.assertIn(reason, line)
+            self.assertNotIn("started", line)
+
+        # Not enough memory: --apply starts nothing at all.
+        for conversation in (ID_A, ID_B):
+            refused(conversation, "skipped (stopped: MemAvailable",
+                    "--apply", "--min-available-gb", "1000000")
+        # Something typed at the prompt but not run.
+        self.tmux("send-keys", "-t", "ai:1.1", "-l", "echo half")
+        refused(ID_A, "text typed at the prompt")
+        # A program in the foreground (what an ssh session would look like).
+        self.tmux("send-keys", "-t", "ai:1.1", "C-u")
+        self.tmux("send-keys", "-t", "ai:1.1", "sleep 600", "Enter")
+        self.wait_until(
+            lambda: self.tmux("display-message", "-p", "-t", "ai:1.1",
+                              "#{pane_current_command}") == "sleep",
+            "sleep to start",
+        )
+        refused(ID_A, "the foreground is not a shell: sleep")
+        # The shell moved to another directory.
+        self.tmux("send-keys", "-t", "ai:2.1", "cd /", "Enter")
+        self.wait_until(
+            lambda: self.tmux("display-message", "-p", "-t", "ai:2.1",
+                              "#{pane_current_path}") == "/",
+            "cd",
+        )
+        refused(ID_B, "working directory differs")
+        # No transcript: the conversation cannot be resumed.
+        self.tmux("send-keys", "-t", "ai:2.1", f"cd {self.work / 'beta'}", "Enter")
+        self.wait_until(
+            lambda: self.tmux("display-message", "-p", "-t", "ai:2.1",
+                              "#{pane_current_path}") == str(self.work / "beta"),
+            "cd back",
+        )
+        for path in (self.home / ".codex/sessions").rglob("*.jsonl"):
+            path.unlink()
+        refused(ID_B, "no transcript of the conversation")
+        # The pane is gone.
+        self.tmux("kill-window", "-t", "ai:2")
+        refused(ID_B, "no pane at that position")
+        time.sleep(0.5)
+        self.assertEqual(self.trace(), [])  # nothing was ever started
+
+    def test_check_after_login_flags_a_snapshot_taken_during_shutdown(self):
+        # Every reboot looked like this before the fix: the server restored a
+        # snapshot taken after the sessions had been stopped.
+        evidence = self.lose_ai_in_a_shutdown_save()
+        time.sleep(1.1)  # the server below starts after the snapshot's second
+        self.restart_server()
+        self.restore()
+        checked = self.recover(check=False)
+        self.assertEqual(checked.returncode, 1, checked.stdout + checked.stderr)
+        self.assertIn("taken while the session was shutting down", checked.stdout)
+        self.assertIn(f"--snapshot {evidence}", checked.stdout)
+        self.assertIn("RESULT: FAIL", checked.stdout)
+        time.sleep(0.5)
+        self.assertEqual(self.trace(), [])
+
+    def test_check_then_apply_restarts_a_session_that_ended_after_login(self):
+        # E.g. Codex leaving on its own when the login had no network yet.
+        self.fixture(with_ai=True)
+        self.save()
+        self.write_transcripts()
+        time.sleep(1.1)  # the server below starts after the snapshot's second
+        self.restart_server()
+        self.restore()
+        self.wait_for_trace(2)
+        self.end_ai("ai:2.1")  # Codex leaves
+        missing = self.recover(check=False)
+        self.assertEqual(missing.returncode, 1)
+        rows = self.rows(missing.stdout)
+        self.assertTrue(rows[ID_A].endswith("running"), rows[ID_A])
+        self.assertTrue(rows[ID_B].endswith("missing"), rows[ID_B])
+        self.assertIn("RESULT: FAIL - not every session is running", missing.stdout)
+
+        fixed = self.rows(self.recover("--apply").stdout)
+        self.assertTrue(fixed[ID_B].endswith("started"), fixed[ID_B])
+        self.assertEqual(self.pane_ai("ai:2.1"), [("codex", ID_B)])
+        self.assertIn("RESULT: PASS", self.recover().stdout)
+
     def test_restored_ordinary_command_is_replayed_as_quoted_argv(self):
         # SEC-3: resurrect types the saved command into the pane shell.
         name = "a;touch PWNED;#"
@@ -573,6 +1002,98 @@ class ResurrectIntegration(PinnedPlugins):
         )
         time.sleep(0.5)
         self.assertFalse((self.work / "alpha/PWNED").exists())
+
+
+@unittest.skipUnless(
+    os.path.isdir("/run/systemd/system") and Path("/proc/self/cgroup").is_file(),
+    "pane scopes need systemd and cgroup v2",
+)
+class PaneScopeWiring(ResurrectServer):
+    """The pane hooks and the restore's pane move, with a fake user manager.
+
+    The private server stands in for the one tmux.service started: it
+    listens on a socket named "default", carries an INVOCATION_ID, and the
+    fake systemctl reports that ID and this test's own cgroup for
+    tmux.service.  The fake busctl only records what it is asked.
+    """
+
+    SOCKET_NAME = "default"
+    INVOCATION = "0123456789abcdef0123456789abcdef"
+
+    def server_environment(self):
+        cgroup = next(
+            line[3:].strip()
+            for line in Path("/proc/self/cgroup").read_text().splitlines()
+            if line.startswith("0::")
+        )
+        (self.home / "systemctl-show").write_text(
+            f"ControlGroup={cgroup}\nInvocationID={self.INVOCATION}\n"
+        )
+        return {"INVOCATION_ID": self.INVOCATION}
+
+    def moves(self):
+        """(time, unit name, pids) of every scope the tool asked for."""
+        path = self.home / "timeline"
+        found = []
+        for line in path.read_text().splitlines() if path.exists() else []:
+            stamp, kind, rest = line.split(" ", 2)
+            words = rest.split()
+            if kind == "busctl" and "StartTransientUnit" in words:
+                at = words.index("au")
+                pids = [int(p) for p in words[at + 2:at + 2 + int(words[at + 1])]]
+                found.append((float(stamp), words[words.index("StartTransientUnit") + 2], pids))
+        return found
+
+    def pane(self, target):
+        pane_id, pid = self.tmux(
+            "display-message", "-p", "-t", target, "#{pane_id} #{pane_pid}"
+        ).split()
+        return pane_id, int(pid)
+
+    def wait_for_move(self, target):
+        pane_id, pid = self.pane(target)
+        unit = f"tmux-pane-{pane_id.lstrip('%')}-{pid}.scope"
+        self.wait_until(
+            lambda: any(name == unit and pid in pids for _, name, pids in self.moves()),
+            f"{unit} for {target}",
+        )
+
+    def test_new_panes_move_as_soon_as_they_are_created(self):
+        self.fixture()
+        self.tmux("new-window", "-d", "-t", "weekly:5")
+        time.sleep(1.0)
+        # Not yet: this server has not restored (or saved) anything.
+        self.assertEqual(self.moves(), [])
+        self.save()  # the server's state is now "last": restore complete
+        self.tmux("new-window", "-d", "-t", "weekly:6")
+        self.wait_for_move("weekly:6.1")
+        self.tmux("split-window", "-d", "-t", "weekly:6")
+        self.wait_for_move("weekly:6.2")
+        self.tmux("new-session", "-d", "-s", "later", "-c", self.work / "beta")
+        self.wait_for_move("later:1.1")
+
+    def test_restore_moves_panes_before_their_programs_start(self):
+        self.fixture(with_ai=True)
+        geometry = self.geometry()
+        self.save()
+        self.restart_server()
+        (self.home / "timeline").unlink()
+        self.restore()
+        self.tmux("kill-session", "-t", "bootstrap")
+        self.wait_for_trace(2)
+        self.assertEqual(self.geometry(), geometry)
+        lines = (self.home / "timeline").read_text().splitlines()
+        # "<time> ai <program> <arguments>"
+        started = {
+            line.split(" ", 3)[2]: float(line.split(" ", 1)[0])
+            for line in lines if line.split(" ", 2)[1] == "ai"
+        }
+        for target, program in (("ai:1.1", "claude"), ("ai:2.1", "codex")):
+            with self.subTest(target=target):
+                _, pid = self.pane(target)
+                moved = [stamp for stamp, _, pids in self.moves() if pid in pids]
+                self.assertTrue(moved, f"{target} was never moved")
+                self.assertLess(min(moved), started[program])
 
 
 class LoginRestoreEndToEnd(PinnedPlugins):
