@@ -1,5 +1,17 @@
 #!/usr/bin/env python3
-"""Enrich a tmux-resurrect snapshot with proven Codex/Claude resume IDs."""
+"""Enrich a tmux-resurrect snapshot with proven Codex/Claude resume IDs.
+
+Run by tmux-resurrect as its post-save-layout hook, i.e. after the snapshot
+file is written and before "last" is repointed at it.  resurrect-save passes:
+
+  TMUX_RESURRECT_HOOK_OK         marker file that reports this hook's result
+  TMUX_RESURRECT_PREVIOUS        the snapshot "last" points at now
+  TMUX_RESURRECT_KEEP_AI         non-empty: systemd is shutting down
+  TMUX_RESURRECT_TEARDOWN_QUERY  resurrect-save itself (--teardown-state)
+
+A snapshot that lost a Codex/Claude session of the previous one while systemd
+is tearing the workspace down is discarded here (see keep_previous).
+"""
 
 from __future__ import annotations
 
@@ -27,6 +39,8 @@ SESSION_META_MAX_BYTES = 64 * 1024
 SAFE_OPTION_VALUE_RE = re.compile(r"[A-Za-z0-9_.:@/+\[\]-]{1,128}")
 # Line types tmux-resurrect's save.sh writes.
 ROW_TYPES = {"pane", "window", "state", "grouped_session"}
+# First word of the marker when the previous snapshot was kept instead.
+KEPT_PREVIOUS = "kept-previous"
 
 
 def proc_stat(pid: int) -> tuple[int, int] | None:
@@ -524,16 +538,73 @@ def saved_command_is_ai(full_command: str) -> bool:
     ))
 
 
-def atomic_write(path: Path, content: str) -> None:
+def ai_session_ids(lines: Iterable[str]) -> set[str]:
+    """Conversation IDs of the Codex/Claude resume commands in a snapshot."""
+    found: set[str] = set()
+    for line in lines:
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) == 11 and fields[0] == "pane" and saved_command_is_ai(fields[10]):
+            found.update(value.lower() for value in UUID_RE.findall(fields[10]))
+    return found
+
+
+def teardown_in_progress() -> bool:
+    """Whether systemd began stopping the panes or the session during this save.
+
+    resurrect-save checked before the save started; this asks again, only
+    when a session of the previous snapshot is missing, because a shutdown may
+    begin while the save is running.
+    """
+    script = os.environ.get("TMUX_RESURRECT_TEARDOWN_QUERY")
+    if not script:
+        return False
+    try:
+        completed = subprocess.run(
+            [script, "--teardown-state"], text=True, timeout=15,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.stdout.strip() in {"panes", "stopping"}
+
+
+def keep_previous(enriched: Iterable[str]) -> tuple[bytes, list[str]] | None:
+    """The previous snapshot's bytes when it must stay "last", else None.
+
+    At shutdown systemd stops Codex and Claude before (or while) the stop
+    hook's save runs, so the new snapshot holds idle shells where sessions
+    were.  It may not replace the snapshot that still names them.  Outside a
+    teardown a missing session was ended by the user and is dropped as usual.
+    """
+    previous_value = os.environ.get("TMUX_RESURRECT_PREVIOUS")
+    if not previous_value:
+        return None
+    try:
+        previous = Path(previous_value).read_bytes()
+    except OSError:
+        return None
+    lost = sorted(
+        ai_session_ids(previous.decode("utf-8", errors="replace").splitlines())
+        - ai_session_ids(enriched)
+    )
+    if not lost:
+        return None
+    if not os.environ.get("TMUX_RESURRECT_KEEP_AI") and not teardown_in_progress():
+        return None
+    return previous, lost
+
+
+def atomic_write(path: Path, content: str | bytes) -> None:
+    data = content.encode("utf-8") if isinstance(content, str) else content
     temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent,
+            mode="wb", dir=path.parent,
             prefix=f".{path.name}.", delete=False,
         ) as stream:
             temporary = Path(stream.name)
             os.fchmod(stream.fileno(), 0o600)
-            stream.write(content)
+            stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
@@ -552,6 +623,14 @@ def run(state_path: Path) -> None:
     enriched = enrich_state(
         lines, {key: int(pane["pid"]) for key, pane in table.items()}, details=table,
     )
+    kept = keep_previous(enriched)
+    if kept is not None:
+        # Byte for byte the snapshot "last" already points at: upstream then
+        # finds nothing changed, deletes this file and leaves "last" alone.
+        previous, lost = kept
+        atomic_write(state_path, previous)
+        atomic_write(marker, f"{KEPT_PREVIOUS} {' '.join(lost)}\n")
+        return
     atomic_write(state_path, "".join(enriched))
     atomic_write(marker, state_path.name + "\n")
 

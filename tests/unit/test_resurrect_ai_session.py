@@ -331,6 +331,96 @@ class RewriteTests(unittest.TestCase):
             self.assertFalse(Path(str(state) + ".ai-ok").exists())
 
 
+class TeardownTests(unittest.TestCase):
+    """A snapshot that lost AI sessions during a teardown is discarded."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.previous = root / "tmux_resurrect_previous.txt"
+        self.state = root / "tmux_resurrect_new.txt"
+        self.marker = root / "marker"
+        self.previous.write_bytes(
+            pane_line("node", f":/opt/ai/bin/claude --resume {ID_A}").encode()
+            + b"window\twork\t2\t:name \xff\n"  # not UTF-8: kept byte for byte
+        )
+        self.state.write_text(pane_line("zsh", ":"))
+        self.panes = {("work", "2", "5"): 123}
+
+    def run_hook(self, identity, **environment):
+        env = {
+            "TMUX_RESURRECT_HOOK_OK": str(self.marker),
+            "TMUX_RESURRECT_PREVIOUS": str(self.previous),
+            **environment,
+        }
+        with mock.patch.dict("os.environ", env), \
+             mock.patch.object(MODULE, "live_pane_table", return_value=live_table()), \
+             mock.patch.object(MODULE, "ai_resume_command", return_value=identity), \
+             mock.patch.object(MODULE, "child_commands", return_value=[]):
+            for name in ("TMUX_RESURRECT_KEEP_AI", "TMUX_RESURRECT_TEARDOWN_QUERY"):
+                if name not in environment:
+                    MODULE.os.environ.pop(name, None)
+            MODULE.run(self.state)
+
+    def test_ids_come_from_ai_resume_commands_only(self):
+        lines = [
+            pane_line("node", f":/opt/ai/bin/claude --model x --resume {ID_A}"),
+            pane_line("node", f":codex resume {ID_B.upper()} --disable hooks"),
+            pane_line("tail", f":tail -f {ID_A[:-1]}0.log"),
+            pane_line("zsh", ":"),
+            "window\twork\t2\t:codex resume " + ID_A + "\n",
+        ]
+        self.assertEqual(MODULE.ai_session_ids(lines), {ID_A, ID_B})
+
+    def test_lost_session_while_shutting_down_keeps_previous_bytes(self):
+        self.run_hook(None, TMUX_RESURRECT_KEEP_AI="1")
+        self.assertEqual(self.state.read_bytes(), self.previous.read_bytes())
+        self.assertEqual(self.marker.read_text(), f"{MODULE.KEPT_PREVIOUS} {ID_A}\n")
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o600)
+
+    def test_lost_session_outside_a_teardown_is_dropped(self):
+        # The user ended it: nothing asked to keep it, nothing is tearing down.
+        self.run_hook(None)
+        self.assertEqual(self.state.read_text(), pane_line("zsh", ":"))
+        self.assertEqual(self.marker.read_text(), self.state.name + "\n")
+
+    def test_teardown_that_began_during_the_save_is_asked_for(self):
+        query = Path(self.tmp.name) / "resurrect-save"
+        for answer, kept in (("panes", True), ("stopping", True),
+                             ("no", False), ("unknown", False)):
+            with self.subTest(answer=answer):
+                query.write_text(
+                    f'#!/bin/sh\n[ "$1" = --teardown-state ] && echo {answer}\n'
+                )
+                query.chmod(0o755)
+                self.state.write_text(pane_line("zsh", ":"))
+                self.run_hook(None, TMUX_RESURRECT_TEARDOWN_QUERY=str(query))
+                self.assertEqual(
+                    self.marker.read_text().startswith(MODULE.KEPT_PREVIOUS), kept
+                )
+                self.assertEqual(
+                    self.state.read_bytes() == self.previous.read_bytes(), kept
+                )
+
+    def test_session_that_is_still_there_never_asks_and_is_saved(self):
+        # Same ID, even in another pane or with other flags: nothing was lost.
+        with mock.patch.object(MODULE, "teardown_in_progress") as asked:
+            self.run_hook(
+                ["/opt/ai/bin/claude", "--model", "x", "--resume", ID_A],
+                TMUX_RESURRECT_KEEP_AI="1",
+            )
+        asked.assert_not_called()
+        self.assertTrue(self.state.read_text().endswith(
+            f":/opt/ai/bin/claude --model x --resume {ID_A}\n"
+        ))
+        self.assertEqual(self.marker.read_text(), self.state.name + "\n")
+
+    def test_missing_previous_snapshot_is_an_ordinary_save(self):
+        self.previous.unlink()
+        self.run_hook(None, TMUX_RESURRECT_KEEP_AI="1")
+        self.assertEqual(self.marker.read_text(), self.state.name + "\n")
+
 
 class ShiftedRowTests(unittest.TestCase):
     """save.sh shifts the row of a pane without a title; the hook rebuilds it."""

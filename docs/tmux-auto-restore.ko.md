@@ -23,7 +23,8 @@ PC 재부팅이나 예기치 않은 종료 이후에도 터미널 작업환경�
 - 모든 저장은 `tmux/resurrect-save` 하나를 거친다. lock으로 중복 저장을 막고,
   저장 hook이 실패하면 이전 저장본을 그대로 둔다. 새로 시작한 tmux 서버가
   마지막 저장본을 아직 복구하지 않았으면 저장하지 않는다(아래 "복구 전 저장
-  보류").
+  보류"). PC를 끄는 중처럼 systemd가 pane의 프로그램을 멈추고 있을 때도
+  저장하지 않는다(아래 "종료 중 저장 보류").
 - Codex·Claude는 실행 중인 프로세스에서 확인한 대화 ID만 저장하여 해당 대화를
   다시 연다(`tmux/resurrect-ai-session.py`, upstream 공식 post-save hook).
   확인되지 않은 ID는 추측하지 않고, 그 pane은 빈 shell로 복구한다.
@@ -33,8 +34,8 @@ PC 재부팅이나 예기치 않은 종료 이후에도 터미널 작업환경�
 | 파일 | 역할 |
 | --- | --- |
 | `tmux/resurrect.conf` | plugin 선언과 옵션, 복구 전후 hook, prefix + C-s 저장 키, `default-command` |
-| `tmux/resurrect-save` | upstream `save.sh`를 lock·hook 검증·복구 전 저장 보류와 함께 실행, 복구 전후 hook(`--pre-restore`, `--post-restore`) |
-| `tmux/resurrect-ai-session.py` | 저장본의 AI pane 명령을 확인된 resume 명령으로 교체 |
+| `tmux/resurrect-save` | upstream `save.sh`를 lock·hook 검증·복구 전 저장 보류·종료 중 저장 보류와 함께 실행, 복구 전후 hook(`--pre-restore`, `--post-restore`) |
+| `tmux/resurrect-ai-session.py` | 저장본의 AI pane 명령을 확인된 resume 명령으로 교체, 칸이 밀린 pane 줄 복원, 종료 중에 AI 대화가 빠진 저장본 폐기 |
 | `systemd/user/tmux.service` | 로그인 시 `tmux/tmux-service-start`로 tmux 백그라운드 시작, 종료 시 저장 후 서버 종료 |
 | `tmux/tmux-service-start` | 데스크톱 변수와 X 쿠키를 받은 뒤 tmux 시작(`--sync`: 로그인마다 갱신) |
 | `systemd/user/tmux-gui-env.service` | 로그인마다 살아 있는 tmux의 화면·클립보드 변수 갱신 |
@@ -163,6 +164,33 @@ tmux set-option -g @tmux-restore-complete on
 - 저장이 보류되면 `journalctl --user -u tmux-resurrect-autosave.service`에
   이유가 남는다.
 
+### 종료 중 저장 보류
+
+PC를 끄거나 재부팅하면 systemd 사용자 관리자가 `tmux.service`와 함께 사용자
+세션의 다른 unit도 멈춘다. pane이 별도 systemd scope(`tmux-pane-<번호>-<pid>.scope`)
+에서 실행되면 그 scope들도 함께 멈춘다. 그러면 Codex·Claude는 SIGTERM을 받고
+먼저 끝나고, 그 뒤에 실행되는 종료 저장은 AI 세션이 하나도 없는 상태를 본다. 그
+저장본이 `last`가 되면 다음 로그인에서 창만 복구되고 세션은 다시 열리지 않는다.
+그래서 `resurrect-save`는 다음 경우에 `last`를 바꾸지 않는다.
+
+- pane scope가 정지 중(`deactivating`)이면 저장하지 않는다. shell은 SIGTERM을
+  무시하므로 scope는 tmux가 pane을 닫을 때까지 정지 중으로 남고, 같은 순간에
+  시작한 종료 저장이 이를 본다.
+- 사용자 관리자가 종료 중이거나, 종료 저장인데 systemd에 물어볼 수 없으면
+  저장은 하되, 이전 `last`에 있던 Codex·Claude 대화가 새 저장본에 없으면 새
+  저장본을 버린다. 비교는 저장 hook이 하며, upstream이 `last`를 바꾸기 전이다.
+- 저장 도중에 종료가 시작된 경우도 같다. hook은 대화가 빠졌을 때 systemd
+  상태를 한 번 더 확인한다.
+
+이때 `last`는 세션이 살아 있던 마지막 저장본(최대 1분 전)으로 남는다.
+종료 저장인지는 systemd가 `ExecStop=`·`ExecStopPost=` 명령에만 넘기는
+`SERVICE_RESULT`로 구분하고, 건너뛴 종료 저장은 성공(0)으로 끝난다. 타이머
+저장은 75로 끝난다.
+
+평소 저장에서 빠진 대화는 사용자가 끝낸 것으로 보고 그대로 저장한다.
+`systemctl --user stop tmux.service`만 한 경우에는 pane scope가 멈추지 않으므로
+그때의 상태가 그대로 저장된다.
+
 ## 복구 범위와 제한
 
 - 저장하는 것은 **작업환경과 재개 정보**다. 실행 중 프로세스의 메모리 상태나
@@ -181,8 +209,9 @@ tmux set-option -g @tmux-restore-complete on
   `codex resume <ID>`는 예전 ID로 남기 때문이다. 명령줄 ID는 실행 중 증거가
   없거나 같은 ID일 때만 쓰고, 서로 다르면 확인된 대화를 쓰며 확인할 수 없으면
   빈 shell로 복구한다.
-- 예기치 않은 종료 시 마지막 저장 이후 약 1분의 변경은 누락될 수 있다. 저장
-  실패나 디스크 문제까지 포함한 절대적인 1분 보장은 아니다.
+- PC를 끄면 마지막 자동 저장(최대 1분 전)의 상태로 복구된다. 예기치 않은 종료
+  에서도 마지막 저장 이후 약 1분의 변경은 누락될 수 있다. 저장 실패나 디스크
+  문제까지 포함한 절대적인 1분 보장은 아니다.
 - 이전 기록에 없는 세션·대화는 복원할 수 없다.
 - OS 로그인 자체를 자동화하지 않는다. 기준은 데스크톱 로그인이다.
 - 저장본에는 터미널 출력 기록이 들어 있으므로 이 PC에만 둔다. 디렉터리는
@@ -248,6 +277,9 @@ tmux show-environment -g WAYLAND_DISPLAY DISPLAY
   - 제목이 빈 pane 때문에 칸이 밀린 줄을 실행 중인 pane 정보로 다시 쓰는지
     (디렉터리, 명령, AI resume 명령), 제목에 든 탭도 고치는지, 어느 종류에도
     속하지 않는 줄은 지우는지.
+  - 종료 중에 AI 대화가 빠진 저장본은 이전 저장본과 바이트 단위로 같게
+    되돌리고 표시에 그 사실을 남기는지, 종료 중이 아니면 그대로 저장하는지,
+    대화가 그대로면 systemd에 묻지 않는지.
   - 이 기능의 파일(tmux.conf 포함)에 특정 사용자 홈의 절대경로, 고정된 DISPLAY
     값, 특정 PC의 개인 설정 설명이 없는지. unit이 `graphical-session.target`
     뒤에 시작하고 로그아웃에 묶이지 않는지, 두 unit의 PATH에 설치기 도구
@@ -281,9 +313,17 @@ tmux show-environment -g WAYLAND_DISPLAY DISPLAY
   - 저장 hook이 실패하면 이전 저장본이 유지되는지.
   - 제목을 비운 pane을 저장·복구해도 저장본의 줄이 온전하고 그 pane이 원래
     디렉터리로 돌아오는지.
+  - 종료 재현: pane의 가짜 Codex·Claude를 먼저 끝낸 뒤 `tmux.service`의 종료
+    저장을 systemd와 같은 방식(`SERVICE_RESULT`)으로 실행해도 `last`와 그 안의
+    resume 명령이 그대로이고, 새 서버에서 복구하면 각 pane에서 그 명령이 실행
+    중인지. pane scope 정지 중, 사용자 관리자 종료 중, systemd 응답 없음의 세
+    경우(가짜 `systemctl`).
+  - 타이머 저장도 같은 상황에서, 그리고 저장 도중에 종료가 시작된 경우에
+    `last`를 바꾸지 않는지.
+  - 사용자가 끝낸 대화는 다음 저장과 평소의 종료 저장에서 빠지는지.
   - 로그인용 임시 세션이 복구 전에는 남고, 복구 후에만 정리되는지. 나중의
     수동 복구는 그 세션을 지우지 않는지.
 
 실제 PC 재부팅, 데스크톱 로그인 시 서비스 시작 순서와 그래픽 환경 변수,
-systemd 타이머의 실제 동작은 이 시험들이 확인하지 않는다. 각 PC에서 위 상태
-확인 명령으로 확인한다.
+systemd 타이머의 실제 동작, 실제 종료 순서에서 systemd가 보고하는 상태는 이
+시험들이 확인하지 않는다. 각 PC에서 위 상태 확인 명령으로 확인한다.
