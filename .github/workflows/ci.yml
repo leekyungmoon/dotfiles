@@ -36,6 +36,25 @@ jobs:
         if: runner.os == 'Linux'
         run: python3 -B -m unittest tests.integration.test_etc_install
 
+  macos-tmux:
+    # Saving, restoring and starting tmux with this system's own tools (bash
+    # 3.2, BSD userland, libproc, lockf), on private servers.
+    name: tmux save and restore on macOS
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - name: tmux
+        run: brew install tmux && tmux -V
+      - name: Integration tests
+        run: >-
+          python3 -B -m unittest
+          tests.integration.test_tmux_launchd_scripts
+          tests.integration.test_tmux_resurrect_integration
+          tests.integration.test_tmux_converge
+
   macos-install:
     # The real installer on a real Mac: install, then repair twice. The
     # runner is a throwaway VM, so its own home is the throwaway HOME.
@@ -80,13 +99,25 @@ jobs:
           result = phases["transaction"]["details"]["result"]
           if result["changed"] or result["retired"]:
               problems.append(f"links changed again: {result['changed'] + result['retired']}")
-          for name in ("gui", "tmux-autosave"):
-              if phases[name]["status"] != "SKIPPED":
-                  problems.append(f"{name} is {phases[name]['status']}, expected SKIPPED")
+          if phases["gui"]["status"] != "SKIPPED":
+              problems.append(f"gui is {phases['gui']['status']}, expected SKIPPED")
+          agents = phases["post-install"]["details"]["launchd"]["agents"]
+          for name in ("tmux", "autosave"):
+              agent = agents[name]
+              print(f"LaunchAgent {name}: {agent['status']} {agent['action']}")
+              if (agent["status"], agent["action"]) != ("PASS", "unchanged"):
+                  problems.append(f"LaunchAgent {name}: {agent}")
           if problems:
               sys.exit("second repair was not a no-op: " + "; ".join(problems))
           print("second repair changed nothing")
           EOF
+      - name: tmux runs, and the autosave agent saves it
+        run: |
+          tmux has-session
+          snapshot="$HOME/.local/share/tmux/resurrect/last"
+          for _ in $(seq 100); do [ -s "$snapshot" ] && break; sleep 2; done
+          cat "$snapshot"
+          python3 ~/.dotfiles/install.py services
       - name: The pinned tools run
         run: |
           export PATH="$HOME/.local/bin:$PATH"
