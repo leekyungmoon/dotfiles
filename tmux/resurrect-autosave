@@ -27,6 +27,16 @@ say() {
   printf '%s %s: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$me" "$*" >&2
 }
 
+# Whether descriptor 3 is open on file $1. On macOS /dev/fd/3 is a device
+# node with an identity of its own, so -ef never matches there; its stat,
+# given no file, describes the descriptor it reads from.
+fd3_is() {
+  [ /dev/fd/3 -ef "$1" ] && return 0
+  [ "$(uname -s)" = Darwin ] || return 1
+  opened=$(/usr/bin/stat -f '%d:%i' <&3 2>/dev/null) || return 1
+  [ "$opened" = "$(/usr/bin/stat -f '%d:%i' "$1" 2>/dev/null)" ]
+}
+
 # launchd opens the log for this run's stdout and stderr before starting it.
 # Past 1 MiB the file becomes <log>.1, and this run's output moves to a new
 # file (unless it goes elsewhere, e.g. to a terminal).
@@ -43,12 +53,15 @@ rotate_log() {
   esac
   [ "$size" -gt 1048576 ] || return 0
   mv -f "$log" "$log.1" || return 0
-  if [ /dev/stdout -ef "$log.1" ]; then
+  exec 3>&1
+  if fd3_is "$log.1"; then
     exec >>"$log"
   fi
-  if [ /dev/stderr -ef "$log.1" ]; then
+  exec 3>&2
+  if fd3_is "$log.1"; then
     exec 2>>"$log"
   fi
+  exec 3>&-
 }
 
 # Send signal $1 to process $2 and all of its descendants (resurrect-save,

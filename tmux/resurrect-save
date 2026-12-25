@@ -276,7 +276,9 @@ state_dir=${state_dir//'~'/"$HOME"}
     exit 1
 }
 mkdir -p -- "$state_dir"
-chmod 700 -- "$state_dir"
+# (No "--": macOS's chmod takes one after the mode for a file name and fails;
+# the path is absolute, so it is never read as an option.)
+chmod 700 "$state_dir"
 
 exec 9>"$state_dir/operation.lock"
 lock_status=0
