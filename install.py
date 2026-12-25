@@ -298,16 +298,9 @@ def ai_cli_exclusions(ctx: Context, opts: Options, *, record: bool = True) -> li
             wanted = True
         if not wanted:
             exclude += [tool_id, *companions]
-            if on_macos(ctx):
-                # python3 there is usually the Command Line Tools' 3.9, which
-                # install.py refuses; the wrapper runs it with Homebrew's.
-                later = f"`~/.dotfiles/install --{option.replace('_', '-')}` "
-            else:
-                later = (
-                    f"`python3 ~/.dotfiles/install.py --{option.replace('_', '-')}` "
-                )
-            ui.log_target(label, ui.GRAY("skipped (your choice; " + later
-                                         + "installs it later)"))
+            ui.log_target(label, ui.GRAY(
+                f"skipped (your choice; `~/.dotfiles/install --{option.replace('_', '-')}` "
+                "installs it later)"))
     if changed and record:
         try:
             _save_choices(ctx.target, choices)

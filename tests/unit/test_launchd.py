@@ -1131,6 +1131,56 @@ class ContinuumLauncherTests(TempHome):
         self.assertTrue(Path(report["moved_to"]).is_file())
 
 
+class OrphanedAgentTests(TempHome):
+    """Agents an earlier ~/.dotfiles came with, once that checkout is gone."""
+
+    def plist(self, name, label=None, **keys):
+        agents = self.home / "Library/LaunchAgents"
+        agents.mkdir(parents=True, exist_ok=True)
+        path = agents / name
+        path.write_bytes(plistlib.dumps({"Label": label or name.removesuffix(".plist"), **keys}))
+        return path
+
+    def test_only_agents_whose_dotfiles_program_is_gone(self):
+        gone = f"{self.home}/.tmux/scripts/persistence.sh"
+        there = self.home / ".dotfiles/bin/mine"
+        there.parent.mkdir(parents=True)
+        there.write_text("#!/bin/sh\n")
+        save = self.plist("org.example.save.plist", ProgramArguments=[gone, "save"])
+        shell = self.plist("start.plist", label="org.example.start",
+                           Program="/bin/sh", ProgramArguments=["sh", gone, "start"])
+        self.plist("org.example.mine.plist", ProgramArguments=[str(there)])
+        self.plist("org.example.other.plist", ProgramArguments=["/opt/gone/tool"])
+        self.plist("org.example.near.plist",
+                   ProgramArguments=[f"{self.home}/.tmux-backup/x.sh"])
+        self.plist("org.example.empty.plist")
+        (self.home / "Library/LaunchAgents/broken.plist").write_text("not a plist")
+        install_plists(self.target)  # ours: their programs are not there either
+        self.assertEqual(launchd.orphaned_agents(self.target), [
+            (save, "org.example.save", gone), (shell, "org.example.start", gone)])
+        kept = {p.name for p in save.parent.iterdir()} - {save.name, shell.name}
+
+        sim = self.sim()
+        sim.load("org.example.save")
+        runner = SimRunner(sim)
+        reports = launchd.retire_orphaned_agents(self.target, runner, "run1")
+        backups = self.target.state_root / "backups/launchd/run1"
+        self.assertEqual([(r["bootout"], r["moved_to"], r["program"]) for r in reports], [
+            ("unloaded", str(backups / save.name), gone),
+            ("not-loaded", str(backups / shell.name), gone)])
+        self.assertEqual([c[1:] for c in runner.calls], [
+            ["bootout", f"gui/{self.target.uid}/org.example.save"],
+            ["bootout", f"gui/{self.target.uid}/org.example.start"]])
+        self.assertEqual({p.name for p in save.parent.iterdir()}, kept)
+        self.assertEqual(plistlib.loads((backups / save.name).read_bytes())["Label"],
+                         "org.example.save")
+        # Nothing left for the next run.
+        self.assertEqual(launchd.retire_orphaned_agents(self.target, runner, "run2"), [])
+
+    def test_no_launch_agents_at_all(self):
+        self.assertEqual(launchd.orphaned_agents(self.target), [])
+
+
 class LogDirTests(TempHome):
     def test_private_log_dir(self):
         path = launchd.prepare_log_dir(self.target)

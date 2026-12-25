@@ -682,6 +682,25 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(claude["verify"], ["2.1.274 (Claude Code)"])
         self.assertTrue(any(a[0].endswith("gpgv") for a in self.runner.names()))
 
+    def test_your_own_claude_command_is_never_replaced(self):
+        launcher = self.fx.target.home / ".local/bin/claude"
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.write_text("#!/bin/sh\nexec /opt/claude --settings mine \"$@\"\n")
+        launcher.chmod(0o700)
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                result = self.fx.run(only=["claude-code"], dry_run=dry_run)
+                self.assertNotEqual(result["status"], "FAIL", result["reasons"])
+                tool = result["details"]["tools"]["claude-code"]
+                self.assertEqual(tool["status"], "SKIPPED")
+                self.assertIn("your own command", tool["plan"])
+                self.assertIn("--settings mine", launcher.read_text())
+        self.assertFalse([url for url in self.fx.fetch.calls if "claude" in url])
+        # A link is what an installer left: replaced as before.
+        launcher.unlink()
+        launcher.symlink_to("/opt/node_modules/claude")
+        self.assertEqual(self.fx.run(only=["claude-code"])["status"], "PASS")
+
     def test_claude_vendor_install_with_wrong_binary_fails(self):
         self.runner.claude_payload = b"something else"
         result = self.fx.run(only=["claude-code"])

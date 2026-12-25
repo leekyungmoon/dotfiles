@@ -6,6 +6,7 @@ import inspect
 import io
 import json
 import os
+import plistlib
 import pwd
 import shutil
 import subprocess
@@ -2134,6 +2135,23 @@ class MacosPostInstallTests(TempHome):
         self.assertIn("tmux-continuum's own launcher; moved to", self.output)
         self.assertNotIn("Tmux.Start.plist", self.sim.loaded)
 
+    def test_agents_of_the_previous_dotfiles_are_set_aside_before_ours_load(self):
+        agents = self.home / "Library/LaunchAgents"
+        gone = str(self.home / ".tmux/scripts/save.sh")
+        (agents / "org.example.save.plist").write_bytes(plistlib.dumps(
+            {"Label": "org.example.save", "ProgramArguments": [gone, "now"]}))
+        self.sim.load("org.example.save")
+        result, _ = self.post()
+        self.assertEqual(result.status, "PASS")
+        self.assertEqual(result.reasons, [])
+        (report,) = result.details["launchd"]["orphaned_agents"]
+        self.assertTrue(Path(report["moved_to"]).is_file())
+        self.assertEqual(report["program"], gone)
+        self.assertLess(self.events.index("launchctl bootout"),
+                        self.events.index("launchctl bootstrap"))
+        self.assertIn(f"ran {gone} of your previous dotfiles; moved to", self.output)
+        self.assertNotIn("org.example.save", self.sim.loaded)
+
     def test_linux_never_touches_launchd(self):
         runner = MacRunner(self.sim, events=self.events)
         with redirect_stdout(io.StringIO()):
@@ -2646,18 +2664,15 @@ class MacosServicesTests(TempHome):
 
 
 class MacosHintAndPackagesTests(TempHome):
-    def test_ai_cli_hint_names_the_wrapper_on_macos(self):
-        for platform, hint, other in ((TAHOE, "`~/.dotfiles/install --codex`", "python3"),
-                                      (NOBLE, "`python3 ~/.dotfiles/install.py --codex`",
-                                       "`~/.dotfiles/install --codex`")):
+    def test_ai_cli_hint_is_the_same_command_everywhere(self):
+        for platform in (TAHOE, NOBLE):
             ctx = self.ctx(platform=platform)
             ui.configure(enabled=False)
             with redirect_stdout(io.StringIO()) as out:
                 exclude = install.ai_cli_exclusions(ctx, install.Options(codex=False,
                                                                          claude_code=True))
             self.assertEqual(exclude, ["codex", "oh-my-codex"])
-            self.assertIn(hint, out.getvalue())
-            self.assertNotIn(other, out.getvalue())
+            self.assertIn("`~/.dotfiles/install --codex` installs it later", out.getvalue())
 
     def test_package_names_come_from_the_platform_profile(self):
         repo = Path(self._tmp.name) / "repo"

@@ -456,6 +456,20 @@
       "purpose": "module docstring"
     },
     {
+      "file": "installer/launchd.py",
+      "line": "The checkout that was in ~/.dotfiles before may have come with agents of",
+      "kind": "link",
+      "classification": "comment",
+      "purpose": "orphaned_agents docstring: which LaunchAgents of an earlier setup are set aside"
+    },
+    {
+      "file": "installer/launchd.py",
+      "line": "file under ~/.dotfiles or ~/.tmux which is not there.",
+      "kind": "link",
+      "classification": "comment",
+      "purpose": "orphaned_agents docstring: how such an agent is recognised"
+    },
+    {
       "file": "manifests/managed-paths.json",
       "line": "\"description\": \"a small machine-owned file that includes ~/.dotfiles/git/gitconfig, so 'git config --global' never writes into the checkout\"",
       "kind": "link",
@@ -1122,18 +1136,10 @@
     },
     {
       "file": "install.py",
-      "line": "f\"`python3 ~/.dotfiles/install.py --{option.replace('_', '-')}` \"",
-      "kind": "link",
-      "classification": "runtime-link",
-      "purpose": "user-facing hint: how to install a skipped AI CLI later from the ~/.dotfiles checkout",
-      "count": 1
-    },
-    {
-      "file": "install.py",
-      "line": "later = f\"`~/.dotfiles/install --{option.replace('_', '-')}` \"",
+      "line": "f\"skipped (your choice; `~/.dotfiles/install --{option.replace('_', '-')}` \"",
       "kind": "link",
       "classification": "guidance",
-      "purpose": "macOS user-facing hint: how to install a skipped AI CLI later; it names the ~/.dotfiles/install wrapper, which runs install.py with Homebrew's python3 (python3 there is usually the Command Line Tools' 3.9, which install.py refuses)"
+      "purpose": "user-facing hint: the command that installs a declined AI CLI later, the same on every platform; the ~/.dotfiles/install wrapper finds a python3 that install.py accepts (macOS's own is 3.9)"
     },
     {
       "file": "install.py",
@@ -2053,6 +2059,24 @@
           "require": [
             "CONTINUUM_PLIST = \"Tmux\\.Start\\.plist\"",
             "folder = target\\.state_root / \"backups\" / \"launchd\" / run_id",
+            "shutil\\.move\\(str\\(path\\), str\\(dest\\)\\)"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "launchd-orphaned-agents-backup",
+      "entrypoint": "install.py install / repair on macOS (installer/launchd.py retire_orphaned_agents, before the installer's own agents load)",
+      "before": "a LaunchAgent of the dotfiles that were in ~/.dotfiles before (tmux at login, an autosave) stayed loaded although its program had gone with that checkout, and failed at every login or every minute",
+      "after": "launchctl bootout gui/<uid>/<label> (not loaded is fine), then the plist is moved to ${XDG_STATE_HOME:-~/.local/state}/personal-dotfiles/backups/launchd/<run id>/ (directories 0700); it is never deleted. Only a plist naming a file under ~/.dotfiles or ~/.tmux that does not exist qualifies",
+      "status": "outside-checkout",
+      "evidence": "tests/unit/test_launchd.py OrphanedAgentTests; tests/unit/test_install_cli.py MacosPostInstallTests.test_agents_of_the_previous_dotfiles_are_set_aside_before_ours_load",
+      "checks": [
+        {
+          "file": "installer/launchd.py",
+          "require": [
+            "def orphaned_agents\\(target\\)",
+            "word\\.startswith\\(roots\\) and not os\\.path\\.lexists\\(word\\)",
             "shutil\\.move\\(str\\(path\\), str\\(dest\\)\\)"
           ]
         }

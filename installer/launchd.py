@@ -876,26 +876,16 @@ def describe_status(view: dict) -> list[str]:
     return lines
 
 
-# --- tmux-continuum's own launcher --------------------------------------------
+# --- launchers of an earlier setup --------------------------------------------
 
-def retire_continuum_launcher(target, runner, run_id: str) -> dict | None:
-    """Unload and set aside ~/Library/LaunchAgents/Tmux.Start.plist.
+def _set_aside(target, runner, run_id: str, path: Path, label: str) -> dict:
+    """Unload ``label`` and move its plist (never delete it) to
+    {state}/personal-dotfiles/backups/launchd/<run id>/ (0700): what
+    happened, with ``error`` when it could not be moved."""
 
-    tmux-continuum writes it for @continuum-boot 'on' (forced 'off' here on
-    macOS) and only ever deletes it, without launchctl; one left from an
-    earlier setup would open a terminal and type tmux at the next login, a
-    second launcher next to the tmux agent. It is moved, not deleted, to
-    {state}/personal-dotfiles/backups/launchd/<run id>/ (0700). None when
-    there is none; otherwise what happened, with ``error`` when it could not
-    be moved.
-    """
-
-    path = target.home / "Library" / "LaunchAgents" / CONTINUUM_PLIST
-    if not os.path.lexists(path):
-        return None
     outcomes: dict[str, str] = {}
-    problems = unload(target, runner, [CONTINUUM_LABEL], outcomes=outcomes)
-    report = {"plist": str(path), "bootout": outcomes.get(CONTINUUM_LABEL, "failed")}
+    problems = unload(target, runner, [label], outcomes=outcomes)
+    report = {"plist": str(path), "bootout": outcomes.get(label, "failed")}
     if problems:
         report["bootout_error"] = problems[0]
     folder = target.state_root / "backups" / "launchd" / run_id
@@ -903,7 +893,7 @@ def retire_continuum_launcher(target, runner, run_id: str) -> dict | None:
         folder.mkdir(parents=True, exist_ok=True)
         os.chmod(folder.parent, 0o700)
         os.chmod(folder, 0o700)
-        dest = folder / CONTINUUM_PLIST
+        dest = folder / path.name
         shutil.move(str(path), str(dest))
     except OSError as exc:
         report["error"] = f"could not move {path} to {folder}: {exc}"
@@ -912,12 +902,65 @@ def retire_continuum_launcher(target, runner, run_id: str) -> dict | None:
     return report
 
 
+def retire_continuum_launcher(target, runner, run_id: str) -> dict | None:
+    """Set aside ~/Library/LaunchAgents/Tmux.Start.plist; None: there is none.
+
+    tmux-continuum writes it for @continuum-boot 'on' (forced 'off' here on
+    macOS) and only ever deletes it, without launchctl; one left from an
+    earlier setup would open a terminal and type tmux at the next login, a
+    second launcher next to the tmux agent.
+    """
+
+    path = target.home / "Library" / "LaunchAgents" / CONTINUUM_PLIST
+    if not os.path.lexists(path):
+        return None
+    return _set_aside(target, runner, run_id, path, CONTINUUM_LABEL)
+
+
+def orphaned_agents(target) -> list[tuple[Path, str, str]]:
+    """(plist, label, missing file) of the user's LaunchAgents that run a
+    file under ~/.dotfiles or ~/.tmux which is not there.
+
+    The checkout that was in ~/.dotfiles before may have come with agents of
+    its own, tmux at login or an autosave among them. It has been moved
+    aside, so they can only fail from now on, every minute if they save. An
+    agent whose file this checkout has too is the user's business.
+    """
+
+    roots = tuple(f"{target.home / name}/" for name in (".dotfiles", ".tmux"))
+    ours = {plist_path(target, agent).name for agent in AGENTS}
+    found = []
+    for path in sorted((target.home / "Library" / "LaunchAgents").glob("*.plist")):
+        if path.name in ours:
+            continue
+        try:
+            with open(path, "rb") as handle:
+                data = plistlib.load(handle)
+            words = [data.get("Program"), *(data.get("ProgramArguments") or ())]
+            label = data.get("Label")
+        except Exception:  # unreadable, or no property list: not ours to judge
+            continue
+        missing = [word for word in words if isinstance(word, str)
+                   and word.startswith(roots) and not os.path.lexists(word)]
+        if missing and isinstance(label, str) and label:
+            found.append((path, label, missing[0]))
+    return found
+
+
+def retire_orphaned_agents(target, runner, run_id: str) -> list[dict]:
+    """Set the :func:`orphaned_agents` aside; what happened to each."""
+
+    return [dict(_set_aside(target, runner, run_id, path, label), program=program)
+            for path, label, program in orphaned_agents(target)]
+
+
 __all__ = [
     "AGENTS", "AUTOSAVE", "Agent", "AgentResult", "ENTRY_IDS", "LABEL_AUTOSAVE",
     "LABEL_TMUX", "ServiceInfo", "TMUX", "agent_env", "agent_named", "bootout",
     "bootstrap", "describe_status", "desired_entries", "disable", "disabled_labels",
     "enable", "environment", "gui_domain_available", "kickstart", "launch_path",
-    "log_dir", "log_path", "parse_disabled", "parse_service", "pick_lang", "plist_path",
-    "prepare_log_dir", "register", "render", "retire_continuum_launcher",
-    "service_info", "status", "unload",
+    "log_dir", "log_path", "orphaned_agents", "parse_disabled", "parse_service",
+    "pick_lang", "plist_path", "prepare_log_dir", "register", "render",
+    "retire_continuum_launcher", "retire_orphaned_agents", "service_info", "status",
+    "unload",
 ]

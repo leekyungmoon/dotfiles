@@ -1574,9 +1574,11 @@ def _register_agent(target, runner, name: str, plan: dict[str, str], env,
 
 def _macos_prepare(target, runner, run_id: str, reasons: list[str],
                    launchd_details: dict) -> None:
-    """Before any agent loads: the log directory, and tmux-continuum's own
-    launcher out of the way (before the converge below loads the config,
-    whose @continuum-boot 'off' would only delete it, never unload it)."""
+    """Before any agent loads: the log directory, and the launchers of an
+    earlier setup out of the way: agents that run files of the dotfiles that
+    were here before, and tmux-continuum's own (before the converge below
+    loads the config, whose @continuum-boot 'off' would only delete it, never
+    unload it)."""
 
     from installer import launchd
 
@@ -1585,16 +1587,23 @@ def _macos_prepare(target, runner, run_id: str, reasons: list[str],
     except OSError as exc:
         reasons.append(f"could not create the LaunchAgent log directory "
                        f"{launchd.log_dir(target)}: {exc}")
-    retired = launchd.retire_continuum_launcher(target, runner, run_id)
-    if retired is None:
-        return
-    launchd_details["continuum_launcher"] = retired
-    if retired.get("moved_to"):
-        ui.log_target(retired["plist"], ui.YELLOW(
-            f"tmux-continuum's own launcher; moved to {retired['moved_to']}"))
-    for key in ("bootout_error", "error"):
-        if retired.get(key):
-            reasons.append(retired[key])
+    retired = []
+    orphans = launchd.retire_orphaned_agents(target, runner, run_id)
+    if orphans:
+        launchd_details["orphaned_agents"] = orphans
+        retired += [(report, f"ran {report['program']} of your previous dotfiles")
+                    for report in orphans]
+    launcher = launchd.retire_continuum_launcher(target, runner, run_id)
+    if launcher is not None:
+        launchd_details["continuum_launcher"] = launcher
+        retired.append((launcher, "tmux-continuum's own launcher"))
+    for report, what in retired:
+        if report.get("moved_to"):
+            ui.log_target(report["plist"], ui.YELLOW(
+                f"{what}; moved to {report['moved_to']}"))
+        for key in ("bootout_error", "error"):
+            if report.get(key):
+                reasons.append(report[key])
 
 
 def _macos_terminfo(target, runner, repo_root: Path, env: dict[str, str],
