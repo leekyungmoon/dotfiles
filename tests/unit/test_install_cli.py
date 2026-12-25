@@ -57,6 +57,7 @@ def make_target(home: Path) -> Target:
                   config_home=home / ".config", cache_home=home / ".cache")
 
 
+LINUX_PROC = unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc")
 NOBLE = Platform("ubuntu", "24.04", "amd64")
 TAHOE = Platform("macos", "26.5.2", "arm64")
 
@@ -1073,6 +1074,7 @@ class ConvergeUnitTests(TempHome):
         fourth = self.holder(stray, cloexec=False)
         self.assertFalse(phases.shell_hooked(fourth.pid, path))
 
+    @LINUX_PROC
     def test_shell_hooked_cannot_tell(self):
         with mock.patch.object(phases.os, "listdir", side_effect=PermissionError("no")):
             self.assertIsNone(phases.shell_hooked(os.getpid(), self.hook_file()))
@@ -1110,6 +1112,7 @@ class ConvergeUnitTests(TempHome):
         self.assertEqual(phases.shell_restart_check(2 ** 22 + 7, "/dev/pts/0", **check),
                          (None, "gone"))
 
+    @LINUX_PROC
     def test_exe_name_of_an_upgraded_binary(self):
         with mock.patch.object(phases.os, "readlink", return_value="/usr/bin/zsh (deleted)"):
             self.assertEqual(phases._exe_name(1), "zsh")
