@@ -1,0 +1,365 @@
+#!/bin/sh
+# Start tmux at macOS login (the counterpart of tmux.service and
+# tmux-service-start on Linux).  The LaunchAgent
+# com.github.leekyungmoon.dotfiles.tmux runs this once when it is loaded
+# (RunAtLoad): at each GUI login, and when install or repair loads it.
+#
+# A running server is left untouched, unless it began within the last
+# LOGIN_WINDOW seconds without restoring the snapshot: then a terminal opened
+# at login started tmux first, and that server is looked after like one of
+# this script's own.  Without a server this starts the detached login server,
+# `tmux new-session -d -s __continuum_startup`, in $HOME; loading the config
+# makes tmux-continuum restore the last tmux-resurrect snapshot into it.
+# Nothing else reports how that went on macOS (continuum decides silently and
+# upstream restore.sh always exits 0), so this script watches the server's
+# @tmux-restore-complete (tmux/resurrect-save sets "restoring" and then "on"
+# around every restore), records the outcome in the server option
+# @tmux-restore-status and logs it with recovery steps.
+#
+# continuum also skips the restore when the config takes longer than its max
+# delay (10 s) to load, as it does while everything starts at once after a
+# boot, and whenever it sees another tmux client at that moment (below): one
+# run by another plugin's background setup, or a terminal running `tmux
+# attach` at login.  When it has not started the restore within the start
+# wait, the snapshot is still there and no halt file says otherwise, this
+# script runs that same restore itself, as continuum's job would have:
+# @resurrect-restore-script-path in the background, tmux found on PATH,
+# output discarded, TMUX naming this server.  It then waits for it as for
+# continuum's and records "restored ... (continuum skipped; restored by
+# tmux-launchd-start)".  Someone may be using the server already.  A restore
+# never changes a pane that exists (@resurrect-never-overwrite); it adds the
+# sessions, windows and panes that are missing.  So the one thing it is not
+# done for automatically is a session that both the server and the snapshot
+# have: that would grow windows under the user's hands, and is reported with
+# the recovery steps instead.
+#
+# This script itself always runs tmux by its absolute path.  continuum skips
+# the restore when `ps -u <uid> -o "command pid"` lists more than one line
+# starting with "tmux" besides the server, and the client starting the server
+# stays alive while the config (TPM and every plugin) loads.  Started as
+# "tmux", that client would count, and any one other tmux client at that
+# moment would make continuum skip.  macOS ps cuts a command column that is
+# not the last one to 16 characters, so "/opt/homebrew/bin/tmux ..." never
+# starts with "tmux".
+#
+# Exit status: 0 when the snapshot was restored (by continuum, or by this
+# script when continuum skipped it), when there was nothing to restore (no
+# snapshot, or the ~/tmux_no_auto_restore halt file) and when a server was
+# left untouched; 3 when a snapshot exists but was not restored; 1 when
+# tmux is missing, HOME is unusable or `tmux new-session` failed (tmux exits
+# 1 on every error); any other status is new-session's own: 126 or 127 when
+# tmux cannot be executed, 128 + N when signal N killed it.
+#
+# Its output goes to the agent's log, $PERSONAL_DOTFILES_LAUNCHD_LOG, which
+# this script keeps near 1 MiB.  Test seams (the agent never sets them):
+# TMUX_LAUNCHD_TMUX (absolute path of tmux), TMUX_LAUNCHD_START_WAIT and
+# TMUX_LAUNCHD_FINISH_WAIT (seconds to wait for the restore to begin, default
+# @continuum-restore-max-delay + 15, and to finish, default 180).
+
+set -u
+
+me=tmux-launchd-start
+LOGIN_WINDOW=300
+
+say() {
+  printf '%s %s: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$me" "$*" >&2
+}
+
+# Whether descriptor 3 is open on file $1. On macOS /dev/fd/3 is a device
+# node with an identity of its own, so -ef never matches there; its stat,
+# given no file, describes the descriptor it reads from.
+fd3_is() {
+  [ /dev/fd/3 -ef "$1" ] && return 0
+  [ "$(uname -s)" = Darwin ] || return 1
+  opened=$(/usr/bin/stat -f '%d:%i' <&3 2>/dev/null) || return 1
+  [ "$opened" = "$(/usr/bin/stat -f '%d:%i' "$1" 2>/dev/null)" ]
+}
+
+# launchd opens the log for this run's stdout and stderr before starting it.
+# Past 1 MiB the file becomes <log>.1, and this run's output moves to a new
+# file (unless it goes elsewhere, e.g. to a terminal).
+rotate_log() {
+  log=${PERSONAL_DOTFILES_LAUNCHD_LOG:-}
+  case $log in
+    /*) ;;
+    *) return 0 ;;
+  esac
+  [ -f "$log" ] && [ ! -L "$log" ] || return 0
+  size=$(wc -c < "$log" 2>/dev/null | tr -d ' \t') || return 0
+  case $size in
+    '' | *[!0-9]*) return 0 ;;
+  esac
+  [ "$size" -gt 1048576 ] || return 0
+  mv -f "$log" "$log.1" || return 0
+  exec 3>&1
+  if fd3_is "$log.1"; then
+    exec >>"$log"
+  fi
+  exec 3>&2
+  if fd3_is "$log.1"; then
+    exec 2>>"$log"
+  fi
+  exec 3>&-
+}
+
+# A whole number of seconds from a seam, else the default.
+seconds() {
+  case ${1:-} in
+    '' | *[!0-9]* | ?????*) printf '%s\n' "$2" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+case ${HOME:-} in
+  /*) ;;
+  *) say "HOME is not an absolute path: ${HOME:-}"; exit 1 ;;
+esac
+cd "$HOME" || exit 1
+rotate_log
+
+if [ -n "${TMUX_LAUNCHD_TMUX:-}" ]; then
+  tmux_bin=$TMUX_LAUNCHD_TMUX
+  case $tmux_bin in
+    /*) ;;
+    *) tmux_bin= ;;
+  esac
+  if [ -z "$tmux_bin" ] || [ ! -x "$tmux_bin" ]; then
+    say "TMUX_LAUNCHD_TMUX is not an absolute path to tmux: $TMUX_LAUNCHD_TMUX"
+    exit 1
+  fi
+else
+  tmux_bin=$(command -v tmux 2>/dev/null) || tmux_bin=
+  case $tmux_bin in
+    /*) ;;
+    *) tmux_bin= ;;
+  esac
+  if [ -z "$tmux_bin" ]; then
+    say "tmux not found on PATH; run: brew install tmux && dotfiles repair"
+    exit 1
+  fi
+fi
+start_wait=${TMUX_LAUNCHD_START_WAIT:-}
+finish_wait=$(seconds "${TMUX_LAUNCHD_FINISH_WAIT:-}" 180)
+
+# What the server and every pane must not inherit: another server's address,
+# launchd's job identity, this script's own settings.
+unset TMUX TMUX_PANE XPC_SERVICE_NAME XPC_FLAGS PERSONAL_DOTFILES_LAUNCHD_LOG \
+  TMUX_LAUNCHD_TMUX TMUX_LAUNCHD_START_WAIT TMUX_LAUNCHD_FINISH_WAIT
+# Programs in panes other than zsh (which sets its own) need a UTF-8 locale.
+case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in
+  *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) ;;
+  *) LANG=en_US.UTF-8; export LANG ;;
+esac
+
+option() {
+  "$tmux_bin" show-option -gqv "$1" 2>/dev/null
+}
+
+# The snapshot continuum restores: "last" in @resurrect-dir (set by the
+# config), as tmux/resurrect-save finds it.
+snapshot_dir() {
+  dir=$(option @resurrect-dir)
+  case $dir in
+    \~/*) dir=$HOME/${dir#\~/} ;;
+    \$HOME/*) dir=$HOME/${dir#\$HOME/} ;;
+    '')
+      dir=${XDG_DATA_HOME:-}
+      case $dir in
+        /*) ;;
+        *) dir=$HOME/.local/share ;;
+      esac
+      dir=$dir/tmux/resurrect
+      ;;
+  esac
+}
+
+# True for a server that a terminal started during this login and that still
+# lacks the snapshot there is: a young one whose restore hooks never ran.
+began_at_login() {
+  snapshot_dir
+  [ -f "$dir/last" ] || return 1
+  began=$("$tmux_bin" display-message -p '#{start_time}' 2>/dev/null) || return 1
+  case $began in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  [ $(($(date +%s) - began)) -le "$LOGIN_WINDOW" ] &&
+    [ -z "$(option @tmux-restore-complete)" ]
+}
+
+did="started tmux"
+if "$tmux_bin" has-session 2>/dev/null; then
+  if ! began_at_login; then
+    say "a tmux server is already running; left untouched"
+    exit 0
+  fi
+  did="found the tmux a terminal had just started"
+else
+  status=0
+  "$tmux_bin" new-session -d -s __continuum_startup || status=$?
+  if [ "$status" -ne 0 ]; then
+    say "tmux new-session failed (exit status $status); nothing was restored"
+    exit "$status"
+  fi
+fi
+
+# Record the outcome in the server and the log.
+report() {
+  "$tmux_bin" set-option -gq @tmux-restore-status "$1" 2>/dev/null || :
+  say "$2"
+}
+
+snapshot_dir
+if [ ! -f "$dir/last" ]; then
+  report "no snapshot" "$did; there is no snapshot to restore yet ($dir/last)"
+  exit 0
+fi
+
+steps="To restore it now press prefix + C-r in tmux.  Until this server restores,
+automatic saves are skipped and keep the snapshot; to keep the current sessions
+instead and save them from now on run: tmux set-option -g @tmux-restore-complete on"
+
+if [ -e "$HOME/tmux_no_auto_restore" ]; then
+  report "not restored: ~/tmux_no_auto_restore exists" \
+    "$did, but did not restore the snapshot: ~/tmux_no_auto_restore turns the automatic restore off; remove it to restore at the next start.
+$steps"
+  exit 0
+fi
+if [ -z "$(option @resurrect-restore-script-path)" ]; then
+  report "not restored: tmux-resurrect is not loaded" \
+    "$did, but tmux-resurrect did not load, so the snapshot was not restored; run: dotfiles repair.
+$steps"
+  exit 3
+fi
+if [ "$(option @continuum-restore)" != on ]; then
+  report "not restored: @continuum-restore is off" \
+    "$did, but this config does not restore automatically (@continuum-restore is not on), so the snapshot was not restored.
+$steps"
+  exit 3
+fi
+
+# The restore state, or "gone" once the server no longer answers (the waits
+# below end then instead of running out).
+restore_state() {
+  "$tmux_bin" show-option -gqv @tmux-restore-complete 2>/dev/null || echo gone
+}
+
+# The sessions that both the server and the snapshot have, on one line; none
+# but the login session, which the restore sets aside or completes
+# (resurrect-save --pre-restore).
+shared_sessions() {
+  "$tmux_bin" list-sessions -F '#{session_name}' 2>/dev/null |
+    awk -F '\t' -v login=__continuum_startup '
+      !server { if ($1 == "pane" || $1 == "window") saved[$2] = 1; next }
+      $0 != login && ($0 in saved) { out = out (out == "" ? "" : ", ") $0 }
+      END { print out }' "$dir/last" server=1 -
+}
+
+# True for an absolute path to an executable file.
+program() {
+  case $1 in
+    /*) [ -f "$1" ] && [ -x "$1" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# Start the restore that continuum skipped (see the top), or say in $why why
+# not.  continuum's job runs the restore script with the TMUX that tmux gives
+# a job started while the config loads, "<socket>,<server pid>,-1"; so does
+# this one, as restore.sh creates each missing session with
+# `tmux -S <the socket in $TMUX>` (an empty one would not reach this server).
+restore_here() {
+  script=$(option @resurrect-restore-script-path)
+  if [ ! -f "$dir/last" ]; then
+    why="The snapshot is gone, so it was not restored from here either."
+  elif [ -e "$HOME/tmux_no_auto_restore" ]; then
+    why="The halt file ~/tmux_no_auto_restore exists now, so it was not restored from here either."
+  elif ! program "$script"; then
+    why="tmux-resurrect's restore script is not an executable file ($script), so it was not restored from here either; run: dotfiles repair."
+  elif shared=$(shared_sessions) && [ -n "$shared" ]; then
+    why="This server already has a session the snapshot has too ($shared), so it was not restored automatically."
+  else
+    server=$("$tmux_bin" display-message -p '#{socket_path},#{pid}' 2>/dev/null) || server=
+    case $server in
+      /*,*)
+        TMUX=$server,-1 "$script" </dev/null >/dev/null 2>&1 &
+        job=$!
+        return 0
+        ;;
+    esac
+    why="The tmux server did not answer, so it was not restored from here either."
+  fi
+  return 1
+}
+
+# continuum restores only into a server younger than its max delay; its
+# restore job sleeps 1 s and the pre-restore hook then marks "restoring".
+max_delay=$(seconds "$(option @continuum-restore-max-delay)" 10)
+start_wait=$(seconds "$start_wait" $((max_delay + 15)))
+state=$(restore_state)
+deadline=$(($(date +%s) + start_wait))
+while [ "$state" != restoring ] && [ "$state" != on ] && [ "$state" != gone ] &&
+  [ "$(date +%s)" -lt "$deadline" ]; do
+  sleep 1
+  state=$(restore_state)
+done
+
+# continuum skipped the restore: restore from here (the finish wait bounds it
+# from now), or note why not.
+by=
+why=
+case $state in
+  restoring | on | gone) ;;
+  *)
+    if restore_here; then
+      by=" (continuum skipped; restored by tmux-launchd-start)"
+      say "tmux-continuum skipped the restore (it does when the config loads slowly or another tmux process runs at startup), so this script restores the snapshot itself"
+      deadline=$(($(date +%s) + finish_wait))
+      # Its pre-restore hook marks "restoring" at once.  Stop early only when
+      # it ended without; that is checked before the state is read, so a
+      # restore that finished in between is seen as "on".
+      while :; do
+        running=
+        kill -0 "$job" 2>/dev/null && running=yes
+        state=$(restore_state)
+        case $state in
+          restoring | on | gone) break ;;
+        esac
+        [ -n "$running" ] && [ "$(date +%s)" -lt "$deadline" ] || break
+        sleep 1
+      done
+    else
+      state=$(restore_state)
+    fi
+    ;;
+esac
+if [ "$state" = restoring ]; then
+  [ -n "$by" ] || deadline=$(($(date +%s) + finish_wait))
+  while [ "$state" = restoring ] && [ "$(date +%s)" -lt "$deadline" ]; do
+    sleep 1
+    state=$(restore_state)
+  done
+fi
+
+case $state in
+  on)
+    report "restored $(date '+%Y-%m-%d %H:%M:%S')$by" "$did and restored the last snapshot$by"
+    exit 0
+    ;;
+  gone)
+    say "the tmux server exited before the snapshot was restored; start tmux to try again"
+    ;;
+  restoring)
+    report "not restored: still restoring after ${finish_wait}s" \
+      "$did, but restoring the snapshot did not finish within ${finish_wait} s.
+$steps"
+    ;;
+  *)
+    [ -z "$by" ] || why="The restore this script started ($script) did not restore it either."
+    text="$did, but tmux-continuum did not restore the snapshot within ${start_wait} s (it skips the restore when the config loads slowly or it sees another tmux process at startup)."
+    [ -z "$why" ] || text="$text
+$why"
+    report "not restored: continuum did not start it within ${start_wait}s" "$text
+$steps"
+    ;;
+esac
+exit 3

@@ -16,8 +16,8 @@
     "nvim_python_host": "python3 on PATH (/usr/bin/python3 with apt python3-pynvim), unless $PYTHON3_HOST_PROG is set; no virtualenv is created",
     "staging": "${XDG_DATA_HOME:-$HOME/.local/share}/personal-dotfiles/staging (scratch clones only)",
     "generation": "${XDG_STATE_HOME:-$HOME/.local/state}/personal-dotfiles/generation (one line '<generation>', derived by install.py from the checkout's content and written atomically at the end of the post actions of every successful install, repair or update; read with zsh builtins, never written, by zsh/zsh.d/dotfiles-reload.zsh at every primary prompt and at Enter on it)",
-    "shell_hook": "${XDG_STATE_HOME:-$HOME/.local/state}/personal-dotfiles/shell-hook (empty, static, 0600, in the 0700 personal-dotfiles directory; created when missing and then held open read-only and close-on-exec by every interactive zsh that loaded zsh/zsh.d/dotfiles-reload.zsh, never written; a symlinked or foreign-owned directory or file, or a directory writable by others, is refused). A process holding a /proc/<pid>/fd link to it is a hooked shell that reloads itself: bin/dotfiles and installer/phases.py never exec over or respawn it",
-    "reload_handover": "$XDG_RUNTIME_DIR/personal-dotfiles (0700) when XDG_RUNTIME_DIR is a directory owned by the user that nobody else can use (in memory, not on disk), else ${XDG_STATE_HOME:-$HOME/.local/state}/personal-dotfiles: .handover.<pid> (the records a reloading zsh hands to the zsh it execs, 0600, O_EXCL, unlinked as soon as it is reopened for reading) and .hist.<pid> (that shell's history list, 0600, removed by the new shell once zsh has read it; a session that keeps no history, HISTFILE unset or SAVEHIST=0, writes it only in the XDG_RUNTIME_DIR place). Both exist only while one shell reloads itself; leftovers of a shell that died meanwhile are removed at the next zsh startup"
+    "shell_hook": "${XDG_STATE_HOME:-$HOME/.local/state}/personal-dotfiles/shell-hook (empty, static, 0600, in the 0700 personal-dotfiles directory; created when missing and then held open read-only and close-on-exec by every interactive zsh that loaded zsh/zsh.d/dotfiles-reload.zsh, never written; a symlinked or foreign-owned directory or file, or a directory writable by others, is refused). A process holding an open descriptor on it is a hooked shell that reloads itself: bin/dotfiles and installer/phases.py never exec over or respawn it. They find that descriptor on Linux as a /proc/<pid>/fd link naming the file or any .../personal-dotfiles/shell-hook (also ' (deleted)'), or one on the same inode (installer/phases.py compares the inode only for a name ending in /shell-hook); on macOS among the descriptors libproc lists (installer/darwin_proc.py open_vnodes), by the same path rule or by the file's device and inode. A descriptor table that cannot be read, and on macOS a removed file the kernel gives no name (it has no ' (deleted)' mark there), count as hooked. Across its own reload the shell passes a descriptor on it to the zsh it execs (_PD_RELOAD_HOOKFD); the new zsh closes that one once it holds its own, and only when it is that file (Linux: its /proc/<pid>/fd link; macOS: fstat, the same device and inode)",
+    "reload_handover": "$XDG_RUNTIME_DIR/personal-dotfiles (0700) when XDG_RUNTIME_DIR is a directory owned by the user that nobody else can use (in memory, not on disk; never on macOS, where an XDG_RUNTIME_DIR a user exports is no in-memory directory), else, on macOS, ${TMPDIR%/}/personal-dotfiles (0700) when $TMPDIR is a directory owned by the user that nobody else can use (the per-user /var/folders/.../T/ the system makes: on disk, outside $HOME), else ${XDG_STATE_HOME:-$HOME/.local/state}/personal-dotfiles: .handover.<pid> (the records a reloading zsh hands to the zsh it execs, 0600, O_EXCL, unlinked as soon as it is reopened for reading; the new zsh reads the descriptor only when it is that file: by its /proc/<pid>/fd link on Linux, by fstat on macOS, a regular file of the user's, unlinked, 0600) and .hist.<pid> (that shell's history list, 0600, removed by the new shell once zsh has read it; a session that keeps no history, HISTFILE unset or SAVEHIST=0, writes it only in the XDG_RUNTIME_DIR place, so never on macOS). Both exist only while one shell reloads itself; leftovers of a shell that died meanwhile are removed at the next zsh startup (a pid lives while /proc/<pid> exists, on macOS while 'kill -0' succeeds)"
   },
   "scan": {
     "roots": [
@@ -456,6 +456,20 @@
       "purpose": "module docstring"
     },
     {
+      "file": "installer/launchd.py",
+      "line": "The checkout that was in ~/.dotfiles before may have come with agents of",
+      "kind": "link",
+      "classification": "comment",
+      "purpose": "orphaned_agents docstring: which LaunchAgents of an earlier setup are set aside"
+    },
+    {
+      "file": "installer/launchd.py",
+      "line": "file under ~/.dotfiles or ~/.tmux which is not there.",
+      "kind": "link",
+      "classification": "comment",
+      "purpose": "orphaned_agents docstring: how such an agent is recognised"
+    },
+    {
       "file": "manifests/managed-paths.json",
       "line": "\"description\": \"a small machine-owned file that includes ~/.dotfiles/git/gitconfig, so 'git config --global' never writes into the checkout\"",
       "kind": "link",
@@ -750,6 +764,13 @@
       "purpose": "autosave timer runs the save wrapper from the checkout (read-only)"
     },
     {
+      "file": "systemd/user/tmux-resurrect-autosave.service",
+      "line": "ExecStartPost=-%h/.dotfiles/bin/tmux-pane-scope sweep",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "every autosave run also moves panes the tmux hooks missed out of tmux.service (read-only; moves processes between cgroups)"
+    },
+    {
       "file": "systemd/user/tmux.service",
       "line": "ExecStop=-%h/.dotfiles/tmux/resurrect-save",
       "kind": "link",
@@ -776,6 +797,27 @@
       "kind": "link",
       "classification": "runtime-link",
       "purpose": "post-save hook script executed from the checkout (run as a script, so no bytecode)"
+    },
+    {
+      "file": "tmux/resurrect.conf",
+      "line": "set-hook -g after-new-window[50] { run-shell -b '\"$HOME/.dotfiles/bin/tmux-pane-scope\" hook #{pane_pid} #{pane_id} >/dev/null 2>&1' }",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "a new window is moved out of tmux.service before its first program starts (read-only; moves processes between cgroups)"
+    },
+    {
+      "file": "tmux/resurrect.conf",
+      "line": "set-hook -g after-split-window[50] { run-shell -b '\"$HOME/.dotfiles/bin/tmux-pane-scope\" hook #{pane_pid} #{pane_id} >/dev/null 2>&1' }",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "a new pane is moved out of tmux.service before its first program starts (read-only; moves processes between cgroups)"
+    },
+    {
+      "file": "tmux/resurrect.conf",
+      "line": "set-hook -g session-created[50] { run-shell -b '\"$HOME/.dotfiles/bin/tmux-pane-scope\" hook #{pane_pid} #{pane_id} >/dev/null 2>&1' }",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "the first pane of a new session is moved out of tmux.service before its first program starts (read-only; moves processes between cgroups)"
     },
     {
       "file": "tmux/statusbar.tmux",
@@ -1070,11 +1112,19 @@
     },
     {
       "file": "tmux/resurrect-save",
-      "line": "# data. Unlike upstream's helpers.sh, never fall back to ~/.tmux/resurrect:",
+      "line": "# never fall back to ~/.tmux/resurrect: ~/.tmux links into the dotfiles",
       "kind": "legacy-mutable-root",
       "classification": "comment",
       "purpose": "explains why snapshots never fall back into the checkout through the ~/.tmux link",
       "count": 1
+    },
+    {
+      "file": "tmux/resurrect-save",
+      "line": "local tool=\"$HOME/.dotfiles/bin/tmux-pane-scope\"",
+      "kind": "link",
+      "classification": "runtime-link",
+      "purpose": "while and after a restore, moves the restored panes out of tmux.service (read-only; moves processes between cgroups)",
+      "count": 2
     },
     {
       "file": "install.py",
@@ -1086,11 +1136,10 @@
     },
     {
       "file": "install.py",
-      "line": "f\"`python3 ~/.dotfiles/install.py --{option.replace('_', '-')}` \"",
+      "line": "f\"skipped (your choice; `~/.dotfiles/install --{option.replace('_', '-')}` \"",
       "kind": "link",
-      "classification": "runtime-link",
-      "purpose": "user-facing hint: how to install a skipped AI CLI later from the ~/.dotfiles checkout",
-      "count": 1
+      "classification": "guidance",
+      "purpose": "user-facing hint: the command that installs a declined AI CLI later, the same on every platform; the ~/.dotfiles/install wrapper finds a python3 that install.py accepts (macOS's own is 3.9)"
     },
     {
       "file": "install.py",
@@ -1371,7 +1420,7 @@
       "before": "none (new)",
       "after": "appends this shell's not-yet-written lines to $HISTFILE (fc -AI), then writes the hand-over for the new zsh (same pid) it execs after the generation changed: .handover.<pid> and .hist.<pid> (fc -W) in the reload hand-over place (see path_contract.reload_handover); the new shell removes .hist.<pid> once zsh has read it, and every zsh removes such files of dead shells at startup; reads, never writes, ${XDG_STATE_HOME:-~/.local/state}/personal-dotfiles/generation",
       "status": "outside-checkout",
-      "evidence": "tests/test-zsh-dotfiles-reload.zsh: the first command after an update enters the history once; the shell keeps its own history list ('r' re-runs its own command), its buffer stack, its PATH order and its session changes (exported variables, an unset HISTFILE or SAVEHIST=0, the umask, a venv's deactivate, the directory stack); ^C during the new shell's startup, a second update meanwhile, _pd_reload_disable or an emptied precmd_functions in the startup and a read-only variable lose nothing; programs the startup starts get no hand-over; no hand-over file is left behind, leftovers of dead shells are swept, a private XDG_RUNTIME_DIR takes the hand-over and an open one does not; with the fixture and with the real zshrc and plugin stack",
+      "evidence": "tests/test-zsh-dotfiles-reload.zsh: the first command after an update enters the history once; the shell keeps its own history list ('r' re-runs its own command), its buffer stack, its PATH order and its session changes (exported variables, an unset HISTFILE or SAVEHIST=0, the umask, a venv's deactivate, the directory stack); ^C during the new shell's startup, a second update meanwhile, _pd_reload_disable or an emptied precmd_functions in the startup and a read-only variable lose nothing; programs the startup starts get no hand-over; no hand-over file is left behind, leftovers of dead shells are swept, a private XDG_RUNTIME_DIR takes the hand-over and an open one does not; with the fixture and with the real zshrc and plugin stack. Its noproc tier repeats the fixture tier with every /proc path of the module pointed at a missing directory (descriptors told by fstat, the umask from the builtin, 'kill -0' for the sweep), then runs the macOS cases ($OSTYPE darwin): a private $TMPDIR takes the hand-over, one open to others, a symlink or none leaves it to the state directory, dead shells' leftovers there are swept, XDG_RUNTIME_DIR is never used and a session that keeps no history writes none",
       "checks": [
         {
           "file": "zsh/zsh.d/dotfiles-reload.zsh",
@@ -1384,7 +1433,10 @@
             "fc -W",
             "\\.handover\\.\\$\\$",
             "\\.hist\\.\\$\\$",
-            "XDG_RUNTIME_DIR/personal-dotfiles"
+            "XDG_RUNTIME_DIR/personal-dotfiles",
+            "\\$\\{TMPDIR%/\\}/personal-dotfiles",
+            "builtin kill -0",
+            "zstat -H st -f \\$1"
           ],
           "forbid": [
             "\\.dotfiles/",
@@ -1408,7 +1460,7 @@
       "before": "none (new)",
       "after": "creates ${XDG_STATE_HOME:-~/.local/state}/personal-dotfiles (0700; missing parents 0700) and the empty file shell-hook in it (0600, O_EXCL) when missing, then holds shell-hook open read-only and close-on-exec (see path_contract.shell_hook); at startup no other write than removing the reload hand-over files of dead shells (see writers.zsh-reload-history-flush), nothing per prompt, nothing under the checkout",
       "status": "outside-checkout",
-      "evidence": "tests/test-zsh-dotfiles-reload.zsh: created 0700/0700/0600, refused symlinked, group-writable and unwritable directories and a symlinked or FIFO hook file, close-on-exec flags, no fork and no write in the state directory over prompts (strace)",
+      "evidence": "tests/test-zsh-dotfiles-reload.zsh: created 0700/0700/0600, refused symlinked, group-writable and unwritable directories and a symlinked or FIFO hook file, close-on-exec flags, no fork and no write in the state directory over prompts (strace); an inherited descriptor that is neither the records nor one on shell-hook (records that keep their name, another file in the mark's place, pipes, an unlinked FIFO) is neither read nor closed, with /proc and, in the noproc tier, without it (fstat: link count, file type, device and inode)",
       "checks": [
         {
           "file": "zsh/zsh.d/dotfiles-reload.zsh",
@@ -1423,6 +1475,21 @@
             "\\$\\{?ZDOTDIR",
             "_DOTFILES_RUNTIME_ROOT",
             "/run/user"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "macos-terminal-shell-sessions",
+      "entrypoint": "macOS Terminal.app: /etc/zshrc_Apple_Terminal, loaded by the /etc/zshrc that zsh/zshrc sources (per-window shell sessions, saved from a zshexit hook)",
+      "before": "a history and a session file per Terminal window under ~/.zsh_sessions, beside the one ~/.zsh_history",
+      "after": "zsh/zshenv exports SHELL_SESSIONS_DISABLE=1 on macOS (Apple's documented switch), so nothing is written under ~/.zsh_sessions and the history stays in the one ~/.zsh_history (the reload hand-over relies on it); the window's working directory (OSC 7) still works. Nothing under the checkout either way",
+      "status": "inert",
+      "checks": [
+        {
+          "file": "zsh/zshenv",
+          "require": [
+            "export SHELL_SESSIONS_DISABLE=1"
           ]
         }
       ]
@@ -1649,14 +1716,15 @@
       "id": "dotfiles-update",
       "entrypoint": "bin/dotfiles update [--fast|--skip-zplug|--skip-vimplug]",
       "before": "cd ~/.dotfiles; git fetch origin; git stash push; git merge --ff-only; python3 install.py; git stash pop (applied whatever stash was newest)",
-      "after": "upstream-style, in place in ~/.dotfiles (kept by decision): git fetch origin; tracked edits are stashed and the entry this run created is identified by the stash reflog; git merge --ff-only; git submodule update --init --recursive; python3 -B install.py; that entry is re-applied by commit id and dropped. If it conflicts, a checkout that was clean is reset to the updated commit, the entry stays in the stash, recovery steps are printed and the exit status is 3",
+      "after": "upstream-style, in place in ~/.dotfiles (kept by decision): git fetch origin; tracked edits are stashed and the entry this run created is identified by the stash reflog; git merge --ff-only; git submodule update --init --recursive; <python> -B install.py, <python> being the one running bin/dotfiles, 3.10 or newer (on macOS it first re-executes itself under Homebrew's python3 when it runs under the Command Line Tools' 3.9); that entry is re-applied by commit id and dropped. If it conflicts, a checkout that was clean is reset to the updated commit, the entry stays in the stash, recovery steps are printed and the exit status is 3",
       "status": "in-checkout-accepted",
       "checks": [
         {
           "file": "bin/dotfiles",
           "require": [
             "git merge --ff-only",
-            "git stash apply --index -q \"\\$stash\""
+            "git stash apply --index -q \"\\$stash\"",
+            "_execv\\(python, \\[python, '-B', os\\.path\\.abspath\\(__file__\\)\\] \\+ sys\\.argv\\[1:\\]\\)"
           ],
           "forbid": [
             "git stash pop"
@@ -1695,6 +1763,22 @@
       ]
     },
     {
+      "id": "dotfiles-services",
+      "entrypoint": "bin/dotfiles services [status|enable|disable] [tmux|autosave ...]",
+      "before": "did not exist upstream",
+      "after": "delegates to `install.py services` with cwd = the checkout and returns its exit status: on macOS that shows, unloads and disables, or enables and loads the two tmux LaunchAgents with launchctl (see writers.launchd-agents); on Linux it only prints the systemctl --user commands. bin/dotfiles itself writes nothing",
+      "status": "redirected",
+      "checks": [
+        {
+          "file": "bin/dotfiles",
+          "require": [
+            "return _installer\\('services', \\*words\\)",
+            "'services': services,"
+          ]
+        }
+      ]
+    },
+    {
       "id": "legacy-install-py",
       "entrypoint": "python install.py",
       "before": "git submodule update --init in the checkout, symlinks (incl. ~/.vim/autoload/plug.vim inside the checkout), antidote update+reset, ~/.tmux/plugins/tpm/bin/install_plugins, lazy update, rm ~/.vim/plugged/*.cloning, etc/terminfo.sh",
@@ -1712,10 +1796,19 @@
     },
     {
       "id": "terminfo",
-      "entrypoint": "etc/terminfo.sh install (zshrc hint)",
+      "entrypoint": "etc/terminfo.sh install (zshrc hint); on macOS also the install.py post actions (installer/phases.py _macos_terminfo) when /usr/bin/infocmp -x tmux-256color finds no entry",
       "before": "tic -x -o ~/.terminfo",
-      "after": "unchanged (outside the checkout)",
-      "status": "outside-checkout"
+      "after": "unchanged (outside the checkout); on macOS the installer runs /usr/bin/tic -x -o ~/.terminfo <checkout>/etc/terminfo/tmux-256color.terminfo, which only reads the checkout's file",
+      "status": "outside-checkout",
+      "checks": [
+        {
+          "file": "installer/phases.py",
+          "require": [
+            "TIC = \"/usr/bin/tic\"",
+            "argv = \\[TIC, \"-x\", \"-o\", str\\(out_dir\\), str\\(source\\)\\]"
+          ]
+        }
+      ]
     },
     {
       "id": "gitconfig-global-writes",
@@ -1804,9 +1897,9 @@
     },
     {
       "id": "python-bytecode-checkout",
-      "entrypoint": "python imports of modules inside the checkout: bin/dotfiles and etc/install -> install.py -> installer/*.py; tests importing tools/, tmux/resurrect-ai-session.py, desktop/input-remapper/",
+      "entrypoint": "python imports of modules inside the checkout: bin/dotfiles and etc/install -> install.py -> installer/*.py; tmux/resurrect-ai-session.py and bin/dotfiles -> installer/darwin_proc.py (macOS only); tests importing tools/, tmux/resurrect-ai-session.py, desktop/input-remapper/; install.py's macOS post actions run tmux/resurrect-ai-session.py --self-test as a script (the same no-bytecode path as the hook; its test files live in a TemporaryDirectory under TMPDIR and are removed)",
       "before": "__pycache__/ under installer/, tools/, tmux/, desktop/, tests/ of the checkout (gitignored, but writes into installer-owned source)",
-      "after": "install.py sets sys.dont_write_bytecode before importing installer/ and bin/dotfiles runs it with -B; zsh/ and tmux.conf start no python from the checkout; resurrect.conf runs resurrect-ai-session.py as a script (a __main__ script writes no bytecode). Test runners must use python -B / PYTHONDONTWRITEBYTECODE=1",
+      "after": "install.py sets sys.dont_write_bytecode before importing installer/ and bin/dotfiles runs it with -B (and re-executes itself with -B under a newer python when its own is older than 3.10); zsh/ and tmux.conf start no python from the checkout; resurrect.conf runs resurrect-ai-session.py as a script (a __main__ script writes no bytecode), and on macOS that script, and bin/dotfiles when it inspects the shell that ran it, set sys.dont_write_bytecode before they import installer/darwin_proc.py from their own checkout (Linux never imports it). Test runners must use python -B / PYTHONDONTWRITEBYTECODE=1",
       "status": "redirected",
       "evidence": "static: markers below. Dev-time test runs without -B still create __pycache__ (seen for tests/unit, tmux/, tools/, installer/ during the parallel lane work)",
       "checks": [
@@ -1820,7 +1913,8 @@
           "file": "bin/dotfiles",
           "require": [
             "sys\\.dont_write_bytecode = True",
-            "'-B'"
+            "'-B'",
+            "(?s)def _import_darwin_proc\\(\\):.*?sys\\.dont_write_bytecode = True\\n.*?from installer import darwin_proc"
           ]
         },
         {
@@ -1833,6 +1927,157 @@
           "file": "tmux/tmux.conf",
           "forbid": [
             "python3? [^\\n]*\\.dotfiles/"
+          ]
+        },
+        {
+          "file": "tmux/resurrect-ai-session.py",
+          "require": [
+            "(?s)sys\\.dont_write_bytecode = True\\n.*from installer import darwin_proc"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tmux-launchd-agent-runs",
+      "entrypoint": "macOS LaunchAgents com.github.leekyungmoon.dotfiles.tmux (tmux/tmux-launchd-start, when loaded: GUI login, install/repair) and com.github.leekyungmoon.dotfiles.tmux-resurrect-autosave (tmux/resurrect-autosave, every 60 s)",
+      "before": "none (new on macOS; on Linux tmux.service and tmux-resurrect-autosave.timer log to the systemd journal)",
+      "after": "launchd appends both programs' stdout and stderr to ${XDG_STATE_HOME:-~/.local/state}/personal-dotfiles/launchd/<label>.log (plist StandardOutPath/StandardErrorPath; directory 0700, created by the installer); past 1 MiB a run renames it to <label>.log.1 (one older generation) and continues in a new <label>.log; resurrect-autosave holds resurrect-save's stderr for one run in a mktemp file under ${TMPDIR:-/tmp}, removed on exit; tmux-launchd-start starts `tmux new-session -d -s __continuum_startup` in ~; when tmux-continuum skipped the login restore and that session is still untouched, it runs @resurrect-restore-script-path itself (TMUX naming that server), the restore continuum would have run (see writers.tmux-resurrect-dir); it records the server option @tmux-restore-status, resurrect-autosave @tmux-autosave-skip-reported (memory only; an install or repair that converges the running server keeps both, installer/phases.py RUNTIME_USER_OPTIONS)",
+      "status": "outside-checkout",
+      "evidence": "tests/integration/test_tmux_launchd_scripts.py: log rotation for both programs under dash and bash 3.2, the temporary file removed, private tmux servers only; nothing is written under the checkout",
+      "checks": [
+        {
+          "file": "tmux/tmux-launchd-start",
+          "require": [
+            "PERSONAL_DOTFILES_LAUNCHD_LOG",
+            "mv -f \"\\$log\" \"\\$log\\.1\"",
+            "cd \"\\$HOME\" \\|\\| exit 1",
+            "@tmux-restore-status",
+            "TMUX=\\$server,-1 \"\\$script\""
+          ]
+        },
+        {
+          "file": "tmux/resurrect-autosave",
+          "require": [
+            "PERSONAL_DOTFILES_LAUNCHD_LOG",
+            "mv -f \"\\$log\" \"\\$log\\.1\"",
+            "mktemp \"\\$\\{TMPDIR:-/tmp\\}/resurrect-autosave\\.XXXXXX\"",
+            "trap 'rm -f \\\"\\$errors\\\"' EXIT",
+            "@tmux-autosave-skip-reported"
+          ]
+        },
+        {
+          "file": "installer/phases.py",
+          "require": [
+            "RUNTIME_USER_OPTIONS = frozenset\\(\\{[^}]*\"@tmux-restore-status\"",
+            "RUNTIME_USER_OPTIONS = frozenset\\(\\{[^}]*\"@tmux-autosave-skip-reported\""
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tmux-resurrect-save-lock",
+      "entrypoint": "tmux/resurrect-save: prefix + C-s, tmux-resurrect-autosave.service and tmux.service's ExecStop (Linux), tmux/resurrect-autosave (macOS agent)",
+      "before": "`flock -n 9 || exit 0` on <@resurrect-dir>/operation.lock: where flock(1) is missing (macOS) every save exited 0 without saving",
+      "after": "operation.lock in @resurrect-dir (${XDG_DATA_HOME:-~/.local/share}/tmux/resurrect, 0700; the file 0600 under umask 077) is locked on fd 9 with flock(1) when present (Linux, unchanged), else /usr/bin/lockf -s -t 0 9 (macOS 15 and later), else python3 fcntl.flock; busy still exits 0, no lock tool or a lock error exits 1 with a message; a save stopped by TERM/INT/HUP puts `last` back; on macOS COPYFILE_DISABLE=1 keeps AppleDouble entries out of pane_contents.tar.gz",
+      "status": "outside-checkout",
+      "evidence": "tests/integration/test_tmux_launchd_scripts.py ResurrectSaveLocking: each lock path holds the lock while save.sh runs, busy is a quiet exit 0, missing tools and lockf errors fail loudly, a stop during save.sh keeps the previous snapshot (bash and bash 3.2); tests/integration/test_tmux_resurrect_integration.py unchanged on Linux",
+      "checks": [
+        {
+          "file": "tmux/resurrect-save",
+          "require": [
+            "exec 9>\"\\$state_dir/operation\\.lock\"",
+            "flock -n 9",
+            "lockf -s -t 0 9",
+            "fcntl\\.flock\\(9, fcntl\\.LOCK_EX \\| fcntl\\.LOCK_NB\\)",
+            "export COPYFILE_DISABLE=1",
+            "trap 'restore_previous_last"
+          ],
+          "forbid": [
+            "(?m)^flock -n 9 \\|\\| exit 0$"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tmux-continuum-boot-macos",
+      "entrypoint": "tmux-continuum's handle_tmux_automatic_start.sh at every plugin load (TPM), driven by resurrect.conf's @continuum-boot",
+      "before": "Linux: a no-op `systemctl --user enable|disable tmux.service` chosen by resurrect.conf's if-shell; macOS: 'off' by accident (no systemd unit)",
+      "after": "Linux unchanged; macOS: @continuum-boot is always 'off' (explicit Darwin line), so continuum's osx_disable.sh deletes ~/Library/LaunchAgents/Tmux.Start.plist (continuum's own terminal launcher, never one of ours) and never runs launchctl",
+      "status": "outside-checkout",
+      "evidence": "tests/integration/test_tmux_launchd_scripts.py ContinuumOnMacOS (fake uname): only Tmux.Start.plist is removed, both agent plists keep their bytes and mtime, no launchctl call; BootLines pins the Linux line",
+      "checks": [
+        {
+          "file": "tmux/resurrect.conf",
+          "require": [
+            "if-shell 'test \"\\$\\(uname -s\\)\" = Darwin' \"set -g @continuum-boot 'off'\\\""
+          ]
+        }
+      ]
+    },
+    {
+      "id": "launchd-agents",
+      "entrypoint": "install.py install / repair on macOS (installer/launchd.py; the post actions in installer/phases.py), install.py services enable|disable (also as bin/dotfiles services) and restore",
+      "before": "none (new on macOS; on Linux tmux.service and tmux-resurrect-autosave.timer are systemd user units)",
+      "after": "the transaction writes ~/Library/LaunchAgents/com.github.leekyungmoon.dotfiles.tmux.plist and ~/Library/LaunchAgents/com.github.leekyungmoon.dotfiles.tmux-resurrect-autosave.plist (rendered per home with absolute paths, mode 0644, entry ids launchd-tmux and launchd-tmux-resurrect-autosave; backed up, drift-checked and restored like every managed path); the macOS post actions create ${XDG_STATE_HOME:-~/.local/state}/personal-dotfiles/launchd (0700) for the agents' logs and load both into gui/<uid> with launchctl bootstrap (after launchctl bootout when the transaction rewrote a plist, never when nothing changed); services disable runs launchctl bootout and launchctl disable (persistent until services enable runs launchctl enable and bootstrap); restore unloads an agent whose plist it removed. Nothing is written under the checkout",
+      "status": "outside-checkout",
+      "evidence": "tests/unit/test_launchd.py (rendering, every launchctl status mapping, registration and unloading on an in-memory launchd); tests/unit/test_install_cli.py MacosPostInstallTests, MacosServicesTests; tests/integration/test_install_flow.py test_macos_* (plists in the temp home's ~/Library/LaunchAgents, mode 0644; repair runs no bootout or bootstrap; services disable survives a repair; restore --baseline unloads both)",
+      "checks": [
+        {
+          "file": "installer/launchd.py",
+          "require": [
+            "LABEL_TMUX = \"com\\.github\\.leekyungmoon\\.dotfiles\\.tmux\"",
+            "LABEL_AUTOSAVE = \"com\\.github\\.leekyungmoon\\.dotfiles\\.tmux-resurrect-autosave\"",
+            "return target\\.home / \"Library\" / \"LaunchAgents\" / f\"\\{agent\\.label\\}\\.plist\"",
+            "return target\\.state_root / \"launchd\"",
+            "os\\.chmod\\(path, 0o700\\)",
+            "mode=0o644\\)"
+          ],
+          "forbid": [
+            "\"KeepAlive\"",
+            "\"TMUX_TMPDIR\":"
+          ]
+        },
+        {
+          "file": "install.py",
+          "require": [
+            "extra \\+= launch_agent_entries\\(ctx\\)",
+            "unload_failed = _unload_restored_agents\\(ctx, data\\)"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "launchd-continuum-launcher-backup",
+      "entrypoint": "install.py install / repair on macOS (installer/launchd.py retire_continuum_launcher, before the running tmux server loads the new config)",
+      "before": "a ~/Library/LaunchAgents/Tmux.Start.plist written by tmux-continuum's @continuum-boot 'on' (an earlier setup) stayed in place and loaded, and opened a terminal running tmux at every login",
+      "after": "launchctl bootout gui/<uid>/Tmux.Start.plist (not loaded is fine), then the file is moved to ${XDG_STATE_HOME:-~/.local/state}/personal-dotfiles/backups/launchd/<run id>/Tmux.Start.plist (directories 0700); it is never deleted, and the installer's own plists are never touched by it",
+      "status": "outside-checkout",
+      "evidence": "tests/unit/test_launchd.py ContinuumLauncherTests; tests/unit/test_install_cli.py MacosPostInstallTests.test_continuum_launcher_is_set_aside_before_the_converge",
+      "checks": [
+        {
+          "file": "installer/launchd.py",
+          "require": [
+            "CONTINUUM_PLIST = \"Tmux\\.Start\\.plist\"",
+            "folder = target\\.state_root / \"backups\" / \"launchd\" / run_id",
+            "shutil\\.move\\(str\\(path\\), str\\(dest\\)\\)"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "launchd-orphaned-agents-backup",
+      "entrypoint": "install.py install / repair on macOS (installer/launchd.py retire_orphaned_agents, before the installer's own agents load)",
+      "before": "a LaunchAgent of the dotfiles that were in ~/.dotfiles before (tmux at login, an autosave) stayed loaded although its program had gone with that checkout, and failed at every login or every minute",
+      "after": "launchctl bootout gui/<uid>/<label> (not loaded is fine), then the plist is moved to ${XDG_STATE_HOME:-~/.local/state}/personal-dotfiles/backups/launchd/<run id>/ (directories 0700); it is never deleted. Only a plist naming a file under ~/.dotfiles or ~/.tmux that does not exist qualifies",
+      "status": "outside-checkout",
+      "evidence": "tests/unit/test_launchd.py OrphanedAgentTests; tests/unit/test_install_cli.py MacosPostInstallTests.test_agents_of_the_previous_dotfiles_are_set_aside_before_ours_load",
+      "checks": [
+        {
+          "file": "installer/launchd.py",
+          "require": [
+            "def orphaned_agents\\(target\\)",
+            "word\\.startswith\\(roots\\) and not os\\.path\\.lexists\\(word\\)",
+            "shutil\\.move\\(str\\(path\\), str\\(dest\\)\\)"
           ]
         }
       ]

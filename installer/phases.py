@@ -13,12 +13,14 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import sys
 import tempfile
 import time
 from pathlib import Path
 
+from installer import platform as plat
 from installer import ui
 
 PASS = "PASS"
@@ -30,6 +32,9 @@ AUTH_REQUIRED = "AUTH_REQUIRED"
 
 # Reported by installer/gui.py on Ubuntu 22.04; permanent, never retried.
 REMAPPER_UNSUPPORTED_REASON = "input-remapper-1.4-cannot-express-intent"
+# macOS: no GUI login domain here (SSH, a sandbox); installer/launchd.py
+# reports it, and the LaunchAgents load at the next desktop login.
+LAUNCHD_GUI_DOMAIN_UNAVAILABLE = "launchd-gui-domain-unavailable"
 STATUSES = (PASS, FAIL, SKIPPED, PENDING_GUI, RELOGIN_REQUIRED, AUTH_REQUIRED)
 
 # Worst first; the overall status of a run is the worst phase status.
@@ -47,8 +52,29 @@ AUTH_TIMEOUT = 30.0
 # Enabled by the manifest's timers.target.wants link; started after reload.
 AUTOSAVE_TIMER = "tmux-resurrect-autosave.timer"
 
-# sun_path is 108 bytes including the NUL; stay well below it.
+# sun_path is 108 bytes including the NUL on Linux, 104 on macOS; stay well
+# below it. tmux resolves TMUX_TMPDIR (/var is /private/var on macOS), so on
+# macOS the resolved path is what is measured.
 SOCKET_PATH_MAX = 100
+
+# tmux.conf's default-terminal. Ubuntu's ncurses has it, and so does macOS 14
+# and later (ncurses 6.0, with an entry from 2015, older than the checkout's);
+# on macOS the installer compiles the checkout's copy into ~/.terminfo only
+# when the system database lacks it.
+TMUX_TERMINFO = "tmux-256color"
+TERMINFO_SOURCE = "etc/terminfo/tmux-256color.terminfo"
+INFOCMP = "/usr/bin/infocmp"
+TIC = "/usr/bin/tic"
+TERMINFO_TIMEOUT = 60.0
+SELF_TEST_TIMEOUT = 120.0
+AI_HOOK = "tmux/resurrect-ai-session.py"
+
+
+def _darwin_host() -> bool:
+    """Whether this process runs on macOS, for the helpers that get no
+    Platform (tests patch it)."""
+
+    return sys.platform == "darwin"
 
 
 @dataclasses.dataclass
@@ -134,14 +160,29 @@ def _out(completed) -> str:
     return data.strip()
 
 
-def child_env(target, base_env: dict[str, str] | None) -> dict[str, str]:
-    """Environment for subprocesses that must behave like the target's login."""
+def child_env(target, base_env: dict[str, str] | None, *,
+              extra_path=None) -> dict[str, str]:
+    """Environment for subprocesses that must behave like the target's login.
+
+    ``extra_path`` (macOS callers: Homebrew's bin and sbin, which a shell
+    gets from zsh/zshenv, but the installer's own PATH may lack right after
+    Homebrew was installed) are put right after ~/.local/bin unless PATH
+    already has them.
+    """
 
     base = dict(base_env or {})
     for key in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR"):
         base.pop(key, None)
     local_bin = str(target.home / ".local" / "bin")
     path = base.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+    if extra_path:
+        parts = path.split(":")
+        missing = []
+        for entry in map(str, extra_path):
+            if entry not in parts and entry not in missing:
+                missing.append(entry)
+        at = parts.index(local_bin) + 1 if local_bin in parts else 0
+        path = ":".join(parts[:at] + missing + parts[at:])
     if local_bin not in path.split(":"):
         path = f"{local_bin}:{path}"
     base.update({
@@ -441,9 +482,14 @@ def start_autosave_timer(target, runner, env) -> tuple[str, list[str], str]:
 # Global user options that hold a server's runtime state rather than its
 # configuration; converging keeps them. tmux/resurrect-save only lets a save
 # replace "last" on a server marked restored, and continuum records when it
-# last saved. A fresh server sets these at run time, not from the config.
+# last saved. On macOS tmux/tmux-launchd-start records how the login restore
+# went (@tmux-restore-status), and tmux/resurrect-autosave that it already
+# reported a skipped save for this server (@tmux-autosave-skip-reported).
+# A fresh server sets these at run time, not from the config.
 RUNTIME_USER_OPTIONS = frozenset({"@tmux-restore-complete",
-                                  "@continuum-save-last-timestamp"})
+                                  "@continuum-save-last-timestamp",
+                                  "@tmux-restore-status",
+                                  "@tmux-autosave-skip-reported"})
 # tmux-continuum (manifests/tmux-plugins.json) auto-restores only when it is
 # loaded into a server younger than @continuum-restore-max-delay seconds
 # (default 10; continuum.tmux just_started_tmux_server). Converging sources
@@ -457,7 +503,9 @@ _OPTION_SCOPES = (("-g", "-g"), ("-gw", "-gw"), ("-s", "-s"))
 _HOOK_SCOPES = ("-g", "-gw")
 _OPTION_NAME_RE = re.compile(r"^@?[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _PLAIN_WORD_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+$")
-_PTS_RE = re.compile(r"^/dev/pts/[0-9]+$")
+# A pane's terminal: /dev/pts/N on Linux (Unix98 ptys only; tmux never gets
+# another kind there), /dev/ttysNNN on macOS.
+_PTS_RE = re.compile(r"^/dev/(?:pts/[0-9]+|ttys[0-9]+)$")
 _PANE_FORMAT = "\t".join(("#{pane_id}", "#{pane_pid}", "#{pane_dead}", "#{pane_in_mode}",
                           "#{alternate_on}", "#{pane_height}", "#{pane_tty}",
                           "#{pane_current_command}", "#{window_index}",
@@ -646,11 +694,33 @@ def _source_lines(tmux, runner, tenv, workdir: Path, label: str,
     return errors or None
 
 
+def _homebrew_prefix_here(env: dict[str, str] | None = None) -> Path:
+    """This Mac's Homebrew prefix (HOMEBREW_PREFIX, else by architecture),
+    for the helpers that get no Platform."""
+
+    try:
+        architecture = plat.normalize_architecture(os.uname().machine)
+    except plat.PlatformError:
+        architecture = "arm64"
+    # homebrew_prefix reads only the distribution and the architecture.
+    return plat.homebrew_prefix(plat.Platform(plat.MACOS, "", architecture), env)
+
+
+def system_tmux_conf(env: dict[str, str] | None = None) -> Path:
+    """The system file tmux reads first, in its build's sysconfdir:
+    /etc/tmux.conf for Ubuntu's tmux, <Homebrew prefix>/etc/tmux.conf for
+    Homebrew's on macOS."""
+
+    if not _darwin_host():
+        return Path("/etc/tmux.conf")
+    return _homebrew_prefix_here(env) / "etc" / "tmux.conf"
+
+
 def default_config_files(target) -> list[Path]:
     """The files a tmux server started without -f loads, as tmux resolves them."""
 
     out, seen = [], set()
-    for path in (Path("/etc/tmux.conf"), target.home / ".tmux.conf",
+    for path in (system_tmux_conf(), target.home / ".tmux.conf",
                  target.config_home / "tmux" / "tmux.conf",
                  target.home / ".config" / "tmux" / "tmux.conf"):
         if path.is_file() and os.path.realpath(path) not in seen:
@@ -681,9 +751,62 @@ def _config_lines(paths: list[Path]) -> list[str]:
     return lines
 
 
-def _proc_stat(pid: int) -> tuple[str, int, int, int] | None:
-    """``(comm, ppid, pgrp, tpgid)`` from /proc/<pid>/stat."""
+# --- the processes of the panes -------------------------------------------------
+#
+# What converge needs to know about a pane's process (its name, executable,
+# parent, process group, terminal, children, argv, open files and directory)
+# comes from /proc on Linux. macOS has no /proc: there (_darwin_host) each
+# function below asks installer/darwin_proc.py instead, which reads the same
+# facts from libproc and sysctl. What it cannot tell (its self-check failed,
+# the process is gone, a descriptor table cannot be read, a removed file has
+# no name) counts against a respawn, never for it.
 
+def _libproc():
+    """installer/darwin_proc.py when it can inspect processes on this Mac,
+    else None (why: :func:`libproc_problem`)."""
+
+    try:
+        from installer import darwin_proc
+
+        return darwin_proc if darwin_proc.available() else None
+    except Exception:  # an unknown macOS: as unavailable
+        return None
+
+
+def libproc_problem() -> str:
+    """Why installer/darwin_proc.py cannot inspect processes here."""
+
+    try:
+        from installer import darwin_proc
+
+        return darwin_proc.unavailable_reason() or "no reason given"
+    except Exception as exc:
+        return f"cannot load installer/darwin_proc.py: {exc}"
+
+
+def _libproc_ask(name: str, *args):
+    """``darwin_proc.<name>(*args)``: None when the backend cannot be used or
+    cannot tell. Its calls are written never to raise; should one raise all
+    the same (a macOS it does not know), that is "cannot tell" too."""
+
+    backend = _libproc()
+    if backend is None:
+        return None
+    try:
+        return getattr(backend, name)(*args)
+    except Exception:
+        return None
+
+
+def _proc_stat(pid: int) -> tuple[str, int, int, int] | None:
+    """``(comm, ppid, pgrp, tpgid)`` from /proc/<pid>/stat (macOS: libproc's
+    proc_bsdinfo, whose comm is also the executable's file name)."""
+
+    if _darwin_host():
+        info = _libproc_ask("bsd_info", pid)
+        if info is None:
+            return None
+        return info.comm, info.ppid, info.pgid, info.tpgid
     fields = _proc_stat_fields(pid)
     if fields is None:
         return None
@@ -695,8 +818,13 @@ def _proc_stat(pid: int) -> tuple[str, int, int, int] | None:
 
 
 def _proc_stat_fields(pid: int) -> tuple[str, list[str]] | None:
-    """``(comm, fields 3...)`` of /proc/<pid>/stat (``fields[0]`` is field 3)."""
+    """``(comm, fields 3...)`` of /proc/<pid>/stat (``fields[0]`` is field 3).
 
+    None on macOS, which has no /proc (:func:`_proc_stat` asks libproc).
+    """
+
+    if _darwin_host():
+        return None
     try:
         data = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         return data[data.index("(") + 1:data.rindex(")")], data[data.rindex(")") + 2:].split()
@@ -705,6 +833,10 @@ def _proc_stat_fields(pid: int) -> tuple[str, list[str]] | None:
 
 
 def _has_children(pid: int) -> bool:
+    if _darwin_host():
+        children = _libproc_ask("children", pid)
+        # A process table that cannot be read: busy, never "no children".
+        return children is None or any(child != pid for child in children)
     for entry in os.listdir("/proc"):
         if entry.isdigit() and entry != str(pid):
             stat = _proc_stat(int(entry))
@@ -721,10 +853,11 @@ def _has_children(pid: int) -> bool:
 # (at Enter on its primary prompt, or before its next prompt) when the
 # generation changes, keeping its exported environment; nothing outside
 # ever restarts it. A process is hooked iff one of its /proc/<pid>/fd links
-# resolves to that file. There is no per-prompt state to go stale: the
-# descriptor lives exactly as long as the zsh process image (it closes on
-# 'exec bash' and on exit, and a reused pid never has it), and it does not
-# depend on /run/user/<uid> or a login session.
+# resolves to that file (macOS: one of the descriptors libproc lists for it
+# is that file, by its path or its device and inode). There is no per-prompt
+# state to go stale: the descriptor lives exactly as long as the zsh process
+# image (it closes on 'exec bash' and on exit, and a reused pid never has
+# it), and it does not depend on /run/user/<uid> or a login session.
 
 SHELL_HOOK_FILE = "shell-hook"
 # The last two components of a hook file wherever its state directory is
@@ -753,7 +886,8 @@ def shell_hooked(pid: int, hook_path: Path) -> bool | None:
     file was removed or replaced since: " (deleted)", or the same inode under
     another name) or any ``.../personal-dotfiles/shell-hook``. False: none
     is. None: cannot tell (the process is gone or its fds cannot be read),
-    which callers treat as hooked: nothing is restarted on a guess.
+    which callers treat as hooked: nothing is restarted on a guess. On macOS
+    see :func:`_libproc_hooked`.
     """
 
     names = _hook_names(hook_path)
@@ -762,6 +896,8 @@ def shell_hooked(pid: int, hook_path: Path) -> bool | None:
         identity = (st.st_dev, st.st_ino)
     except OSError:
         identity = None
+    if _darwin_host():
+        return _libproc_hooked(pid, names, identity)
     base = f"/proc/{pid}/fd"
     try:
         fds = os.listdir(base)
@@ -793,6 +929,37 @@ def shell_hooked(pid: int, hook_path: Path) -> bool | None:
     return False
 
 
+def _libproc_hooked(pid: int, names: set[str], identity) -> bool | None:
+    """:func:`shell_hooked` on macOS, from the descriptors libproc lists.
+
+    Each comes with the file's path as the kernel names it now, and its
+    device and inode. True: a descriptor whose path is one of ``names`` or
+    ends in .../personal-dotfiles/shell-hook, or which is the hook file
+    itself (its device and inode, whatever its name). macOS never marks a
+    removed file " (deleted)", and may give it no name at all: such a
+    descriptor (link count 0, empty path) may be a removed hook file, so
+    unless another one is the hook the answer is None, as it is when the
+    table cannot be read or the process exited meanwhile.
+    """
+
+    entries = _libproc_ask("open_vnodes", pid)
+    if entries is None:
+        return None
+    if identity is not None:  # libproc reports the 32-bit device number
+        identity = (identity[0] & 0xFFFFFFFF, identity[1])
+    nameless = False
+    for entry in entries:
+        if entry.path and (entry.path in names or entry.path.endswith(_HOOK_SUFFIX)):
+            return True
+        if identity is not None and (entry.dev, entry.ino) == identity:
+            return True
+        if entry.nlink == 0 and not entry.path:
+            nameless = True
+    if nameless or _libproc_ask("bsd_info", pid) is None:
+        return None
+    return False
+
+
 # --- which pane shells are respawned ---------------------------------------------
 
 # Options that make a shell run commands instead of reading the terminal.
@@ -801,6 +968,15 @@ _LONG_COMMAND_OPTIONS = ("--command", "--init-command")
 
 
 def _cmdline(pid: int) -> list[str] | None:
+    if _darwin_host():
+        argv = _libproc_ask("argv", pid)
+        if not argv:
+            return None
+        # libproc's argv is exact; the /proc reader below drops trailing
+        # empty arguments, so they are dropped here too (the same argv).
+        while argv and not argv[-1]:
+            argv = argv[:-1]
+        return argv
     try:
         data = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
@@ -842,6 +1018,12 @@ def interactive_invocation(argv: list[str]) -> bool:
 
 
 def _std_fds_on(pid: int, tty: str) -> bool:
+    if _darwin_host():
+        entries = _libproc_ask("open_vnodes", pid)
+        if entries is None:
+            return False
+        paths = {entry.fd: entry.path for entry in entries}
+        return all(paths.get(fd) == tty for fd in (0, 1, 2))
     try:
         return all(os.readlink(f"/proc/{pid}/fd/{fd}") == tty for fd in (0, 1, 2))
     except OSError:
@@ -849,6 +1031,11 @@ def _std_fds_on(pid: int, tty: str) -> bool:
 
 
 def _exe_name(pid: int) -> str | None:
+    if _darwin_host():
+        # proc_pidpath. Without a path for the executable (one removed since,
+        # by a Homebrew upgrade, say) the answer is None: cannot tell.
+        exe = _libproc_ask("exe", pid)
+        return os.path.basename(exe) if exe else None
     try:
         exe = os.readlink(f"/proc/{pid}/exe")
     except OSError:
@@ -890,8 +1077,14 @@ def shell_restart_check(pid: int, tty: str, *, hook_path: Path) -> tuple[str | N
     /proc/<pid>/environ. Respawning such a shell loses that. Every shell
     started with this repository's config is hooked, so this applies only
     to shells that predate it, and only when the generation changes.
+
+    On macOS libproc answers instead of /proc (see :func:`_libproc`), with
+    the same rules; without a usable backend no shell is respawned
+    ("inspect-unavailable").
     """
 
+    if _darwin_host() and _libproc() is None:
+        return None, "inspect-unavailable"
     stat = _proc_stat(pid)
     if stat is None:
         return None, "gone"
@@ -910,6 +1103,8 @@ def shell_restart_check(pid: int, tty: str, *, hook_path: Path) -> tuple[str | N
         return None, "hook-unknown"
     if hooked:
         return None, "hooked"
+    if _darwin_host():
+        return _libproc_directory(pid)
     try:
         cwd = os.readlink(f"/proc/{pid}/cwd")
     except OSError:
@@ -917,6 +1112,20 @@ def shell_restart_check(pid: int, tty: str, *, hook_path: Path) -> tuple[str | N
     if not os.path.isdir(cwd):  # a removed cwd reads "... (deleted)"
         return None, "no-directory"
     return cwd, "restart"
+
+
+def _libproc_directory(pid: int) -> tuple[str | None, str]:
+    """The last check of :func:`shell_restart_check` on macOS: the shell's
+    working directory, from libproc, still exists."""
+
+    cwd = _libproc_ask("cwd", pid)
+    if cwd is None:
+        # Gone, or a directory the kernel has no name for (removed).
+        return None, "gone" if _proc_stat(pid) is None else "no-directory"
+    if not os.path.isdir(cwd):
+        return None, "no-directory"
+    return cwd, "restart"
+
 
 def _respawn_argv(command: str, shell: str, path: str) -> list[str] | None:
     """How a new pane of this server would start, as respawn-pane arguments."""
@@ -1000,11 +1209,11 @@ def respawn_idle_panes(tmux, runner, tenv, *, hook_path: Path
     per session that shows it (grouped sessions, linked windows); each pane
     counts once.
 
-    Everything is checked again, from tmux and /proc, right before the
-    pane's screen is scrolled into its history, and once more right before
-    respawn-pane; a pane that fails either check is left alone (after the
-    first one, it is not even scrolled). What remains is the moment between
-    the last check and respawn-pane -k itself.
+    Everything is checked again, from tmux and /proc (macOS: libproc),
+    right before the pane's screen is scrolled into its history, and once
+    more right before respawn-pane; a pane that fails either check is left
+    alone (after the first one, it is not even scrolled). What remains is
+    the moment between the last check and respawn-pane -k itself.
     """
 
     listed = runner.run([tmux, "list-panes", "-a", "-F", _PANE_FORMAT], timeout=30,
@@ -1095,10 +1304,15 @@ def _server_binary(tmux, runner, version: str, pid: str) -> tuple[str, str | Non
     wanted = f"tmux {version}"
     if version_of(tmux) == wanted:
         return tmux, None
-    try:
-        exe = os.readlink(f"/proc/{int(pid)}/exe")
-    except (OSError, ValueError):
-        exe = None
+    if _darwin_host():
+        # proc_pidpath: the server's own binary, such as the Homebrew Cellar
+        # path of the version it started from.
+        exe = _libproc_ask("exe", int(pid)) if pid.isdigit() else None
+    else:
+        try:
+            exe = os.readlink(f"/proc/{int(pid)}/exe")
+        except (OSError, ValueError):
+            exe = None
     if exe and os.access(exe, os.X_OK) and version_of(exe) == wanted:
         return exe, None
     return tmux, (f"the running server is {wanted} but {tmux} is "
@@ -1131,6 +1345,9 @@ def converge_summary(details: dict) -> str | None:
         return None
     if details.get("respawn") == "generation-unchanged":
         return "tmux: applied the new config"
+    if details.get("respawn") == "unavailable":
+        return ("tmux: applied the new config; no shell was restarted (process "
+                "inspection is unavailable on this Mac)")
     count = details.get("respawned_panes", 0)
     return (f"tmux: applied the new config; restarted {count} idle "
             f"shell{'' if count == 1 else 's'}")
@@ -1142,6 +1359,21 @@ def generation_changed(generation: str | None, previous: str | None) -> bool:
     install over another setup)."""
 
     return generation is not None and generation != previous
+
+
+def _loaded_from_resolved_home(target, loaded: list[str]) -> bool:
+    """macOS: whether the server loaded a config inside this home as tmux
+    resolves it. tmux records every file it loaded by its resolved path, so
+    a home reached through a symlink (any home under /tmp, which is
+    /private/tmp there) shows resolved. Always False on Linux, whose check
+    is the one in :func:`converge_running_tmux`."""
+
+    if not _darwin_host():
+        return False
+    real = os.path.realpath(target.home)
+    home = real.rstrip("/") + "/"
+    conf = os.path.join(real, ".tmux.conf")
+    return any(path == conf or path.startswith(home) for path in loaded)
 
 
 def converge_running_tmux(target, runner, env: dict[str, str] | None = None, *,
@@ -1171,7 +1403,9 @@ def converge_running_tmux(target, runner, env: dict[str, str] | None = None, *,
     Returns ``(reasons, details)``: ``reasons`` lists only problems;
     ``details["outcome"]`` is one of converged, no-running-server,
     running-server-uses-another-config, failed; ``details["respawn"]`` is
-    done or generation-unchanged; ``details["restarted"]`` names each
+    done or generation-unchanged (macOS also: unavailable, when no process
+    can be inspected, with the reason in ``details["respawn_problem"]``;
+    then no shell is touched); ``details["restarted"]`` names each
     respawned pane (session:window.pane) and its directory,
     ``details["kept"]`` counts the panes left as they are, by reason.
     """
@@ -1200,7 +1434,8 @@ def converge_running_tmux(target, runner, env: dict[str, str] | None = None, *,
     # running another user's or another home's config is left alone.
     home = str(target.home).rstrip("/") + "/"
     conf = str(target.home / ".tmux.conf")
-    if not any(path == conf or path.startswith(home) for path in loaded):
+    if not any(path == conf or path.startswith(home) for path in loaded) \
+            and not _loaded_from_resolved_home(target, loaded):
         details["outcome"] = "running-server-uses-another-config"
         return [], details
 
@@ -1230,6 +1465,15 @@ def converge_running_tmux(target, runner, env: dict[str, str] | None = None, *,
         details["respawn"] = "generation-unchanged"
         details["restarted"] = []
         details["kept"] = {}
+    elif _darwin_host() and _libproc() is None:
+        # macOS without a working process backend: no pane shell can be
+        # checked, so none is respawned. Not a failure (the config is in
+        # place, and every shell of this repository reloads itself); the
+        # summary line says it.
+        details["respawn"] = "unavailable"
+        details["respawn_problem"] = libproc_problem()
+        details["restarted"] = []
+        details["kept"] = {}
     else:
         # Only with the new config in place: its default-command starts them.
         restarted, kept, why = respawn_idle_panes(
@@ -1249,6 +1493,184 @@ def converge_running_tmux(target, runner, env: dict[str, str] | None = None, *,
     return [], details
 
 
+# --- macOS: the LaunchAgents, terminfo and the AI hook self-test ------------------
+
+def _launch_agent_plan(target, launch_agents: dict | None) -> dict[str, str]:
+    """entry id -> changed | kept | unchanged | missing for each plist.
+
+    ``launch_agents`` comes from install.py: the ids the transaction
+    ``changed`` (rewrote), ``kept`` (left as the user edited them) and left
+    ``unchanged``, and whether it ``applied`` them at all. Without it, a
+    plist on disk counts as unchanged.
+    """
+
+    from installer import launchd
+
+    plan = {}
+    if launch_agents is None:
+        for agent in launchd.AGENTS:
+            present = launchd.plist_path(target, agent).is_file()
+            plan[agent.entry_id] = "unchanged" if present else "missing"
+        return plan
+    changed = set(launch_agents.get("changed") or ())
+    kept = set(launch_agents.get("kept") or ())
+    unchanged = launch_agents.get("unchanged")
+    for agent in launchd.AGENTS:
+        if agent.entry_id in changed:
+            plan[agent.entry_id] = "changed"
+        elif agent.entry_id in kept:
+            plan[agent.entry_id] = "kept"
+        elif (agent.entry_id in unchanged if unchanged is not None
+              else bool(launch_agents.get("applied"))):
+            plan[agent.entry_id] = "unchanged"
+        else:
+            plan[agent.entry_id] = "missing"
+    return plan
+
+
+_AGENT_DOES = {"tmux": "starts tmux at login", "autosave": "saves tmux every minute"}
+
+
+def _register_agent(target, runner, name: str, plan: dict[str, str], env,
+                    statuses: list[str], reasons: list[str], launchd_details: dict) -> None:
+    """Register one LaunchAgent and fold its result into the phase.
+
+    FAIL and RELOGIN_REQUIRED decide the phase status; an agent the user
+    disabled is left off with a reason only (the phase itself did run).
+    """
+
+    from installer import launchd
+
+    agent = launchd.agent_named(name)
+    plist = launchd.plist_path(target, agent)
+    state = plan.get(agent.entry_id, "missing")
+    if state == "missing":
+        result = launchd.AgentResult(
+            FAIL, [f"{plist} was not installed by this run; run: dotfiles repair"],
+            {"label": agent.label, "plist": str(plist), "action": "missing"})
+    else:
+        result = launchd.register(target, runner, agent, changed=state == "changed", env=env)
+    launchd_details.setdefault("agents", {})[agent.name] = dict(
+        result.details, status=result.status, plist_state=state)
+    does = _AGENT_DOES[agent.name]
+    action = result.details.get("action")
+    if result.status == PASS:
+        done = "already loaded" if action == "unchanged" else "loaded"
+        ui.log_target(plist, ui.GREEN(f"LaunchAgent {done}; {does}"))
+    elif result.status == SKIPPED:
+        ui.log_target(plist, ui.GRAY(f"LaunchAgent disabled by you; left off "
+                                     f"(dotfiles services enable {agent.name})"))
+    elif result.status == RELOGIN_REQUIRED:
+        ui.log_target(plist, ui.YELLOW("no desktop login session here; the LaunchAgent "
+                                       "loads at your next login"))
+    else:
+        ui.log_target(plist, ui.RED("LaunchAgent not loaded (see below)"))
+    if result.status in (FAIL, RELOGIN_REQUIRED):
+        statuses.append(result.status)
+    for reason in result.reasons:
+        if reason not in reasons:  # both agents report a missing GUI domain
+            reasons.append(reason)
+
+
+def _macos_prepare(target, runner, run_id: str, reasons: list[str],
+                   launchd_details: dict) -> None:
+    """Before any agent loads: the log directory, and the launchers of an
+    earlier setup out of the way: agents that run files of the dotfiles that
+    were here before, and tmux-continuum's own (before the converge below
+    loads the config, whose @continuum-boot 'off' would only delete it, never
+    unload it)."""
+
+    from installer import launchd
+
+    try:
+        launchd_details["log_dir"] = str(launchd.prepare_log_dir(target))
+    except OSError as exc:
+        reasons.append(f"could not create the LaunchAgent log directory "
+                       f"{launchd.log_dir(target)}: {exc}")
+    retired = []
+    orphans = launchd.retire_orphaned_agents(target, runner, run_id)
+    if orphans:
+        launchd_details["orphaned_agents"] = orphans
+        retired += [(report, f"ran {report['program']} of your previous dotfiles")
+                    for report in orphans]
+    launcher = launchd.retire_continuum_launcher(target, runner, run_id)
+    if launcher is not None:
+        launchd_details["continuum_launcher"] = launcher
+        retired.append((launcher, "tmux-continuum's own launcher"))
+    for report, what in retired:
+        if report.get("moved_to"):
+            ui.log_target(report["plist"], ui.YELLOW(
+                f"{what}; moved to {report['moved_to']}"))
+        for key in ("bootout_error", "error"):
+            if report.get(key):
+                reasons.append(report[key])
+
+
+def _macos_terminfo(target, runner, repo_root: Path, env: dict[str, str],
+                    reasons: list[str], details: dict) -> None:
+    """Compile tmux-256color into ~/.terminfo when the system lacks it.
+
+    tmux.conf makes every pane's TERM tmux-256color; without a description
+    of it programs in panes would complain or fall back. macOS 14 and later
+    ship one (ncurses 6.0's, from 2015, older than the checkout's
+    etc/terminfo/tmux-256color.terminfo), which ``infocmp -x`` finds, so
+    nothing is compiled there; only a system without one gets the
+    checkout's copy. Done before the tmux agent can start a server. A
+    failure is reported with the exact command, never fatal.
+    """
+
+    try:
+        known = runner.run([INFOCMP, "-x", TMUX_TERMINFO], timeout=TERMINFO_TIMEOUT,
+                           check=False, env=env, read_only=True).returncode == 0
+    except Exception:  # cannot tell: compile it, which is harmless
+        known = False
+    if known:
+        details["terminfo"] = "present"
+        return
+    out_dir = target.home / ".terminfo"
+    source = Path(repo_root) / TERMINFO_SOURCE
+    argv = [TIC, "-x", "-o", str(out_dir), str(source)]
+    try:
+        done = runner.run(argv, timeout=TERMINFO_TIMEOUT, check=False, env=env)
+    except Exception as exc:
+        problem = str(exc)
+    else:
+        problem = None if done.returncode == 0 else (
+            _tail(done.stderr) or f"exit status {done.returncode}")
+    if problem:
+        details["terminfo"] = "failed"
+        reasons.append(f"could not compile the {TMUX_TERMINFO} terminal description: "
+                       f"{problem}; run: {' '.join(shlex.quote(a) for a in argv)}")
+        return
+    details["terminfo"] = "installed"
+    ui.log_target(out_dir, ui.GREEN(f"{TMUX_TERMINFO} compiled from '{source}'"))
+
+
+def _macos_hook_self_test(target, runner, repo_root: Path, env: dict[str, str],
+                          reasons: list[str], details: dict) -> None:
+    """Run the AI hook's --self-test as tmux runs the hook: the script
+    itself (its #!/usr/bin/env python3), with the agents' PATH, so it is the
+    same python3. A failure is a reason, never a FAIL: saves still keep the
+    layout, directories and pane contents."""
+
+    hook = Path(repo_root) / AI_HOOK
+    try:
+        done = runner.run([str(hook), "--self-test"], timeout=SELF_TEST_TIMEOUT,
+                          check=False, env=env, cwd=target.home, read_only=True)
+    except Exception as exc:
+        problem = str(exc)
+    else:
+        problem = None if done.returncode == 0 else (
+            _tail(done.stderr) or f"exit status {done.returncode}")
+    if problem is None:
+        details["ai_hook_self_test"] = "pass"
+        return
+    details["ai_hook_self_test"] = "fail"
+    reasons.append("process inspection unavailable: Codex/Claude resume commands will "
+                   "not be saved (layouts, directories and pane contents still are): "
+                   + problem)
+
+
 def post_install_phase(target, runner, *, repo_root: Path, run_id: str,
                        systemd_units_applied: bool,
                        env: dict[str, str] | None = None,
@@ -1256,7 +1678,9 @@ def post_install_phase(target, runner, *, repo_root: Path, run_id: str,
                        skip_vimplug: bool = False,
                        tmux_env: dict[str, str] | None = None,
                        record_generation=None,
-                       hook_path: Path | None = None) -> PhaseResult:
+                       hook_path: Path | None = None,
+                       launch_agents: dict | None = None,
+                       platform=None) -> PhaseResult:
     """The post actions, in this order:
 
     1. the pinned tmux plugins, linux-terminal-copy-mode at its pinned
@@ -1271,11 +1695,25 @@ def post_install_phase(target, runner, *, repo_root: Path, run_id: str,
 
     ``tmux_env`` addresses the user's tmux server (it keeps TMUX_TMPDIR,
     which ``env`` from :func:`child_env` drops); it defaults to ``env``.
+
+    On macOS (``platform``) launchd takes systemd's place: the log
+    directory and tmux-continuum's own launcher first, then the autosave
+    agent where the systemd units are on Linux; after the converge the
+    tmux-256color terminfo, the tmux agent last (loading it starts a server
+    only when none runs, so the converge never waits out or resets a server
+    this run started) and the AI hook's self-test. ``launch_agents`` says
+    which plists the transaction changed (see :func:`_launch_agent_plan`).
     """
 
     statuses: list[str] = []
     reasons: list[str] = []
     details: dict = {}
+    darwin = bool(getattr(platform, "is_macos", False))
+    if darwin:
+        plan = _launch_agent_plan(target, launch_agents)
+        installer_env = tmux_env if tmux_env is not None else env
+        launchd_details: dict = {}
+        details["launchd"] = launchd_details
 
     try:
         status, why, plugin_details = install_tmux_plugins(target, runner, repo_root, run_id)
@@ -1293,7 +1731,11 @@ def post_install_phase(target, runner, *, repo_root: Path, run_id: str,
     reasons += why
     details["copy_mode"] = copy_details
 
-    if not systemd_units_applied:
+    if darwin:
+        _macos_prepare(target, runner, run_id, reasons, launchd_details)
+        _register_agent(target, runner, "autosave", plan, installer_env, statuses, reasons,
+                        launchd_details)
+    elif not systemd_units_applied:
         details["systemd"] = "units-skipped"
     elif systemd_user_reachable(runner, env):
         completed = runner.run(["systemctl", "--user", "daemon-reload"],
@@ -1344,6 +1786,16 @@ def post_install_phase(target, runner, *, repo_root: Path, run_id: str,
     if summary:
         ui.log(summary)
 
+    if darwin:
+        from installer import launchd
+
+        # As the agents run: their PATH and LANG from the installed plist.
+        agent_env = launchd.agent_env(target, launchd.TMUX, installer_env)
+        _macos_terminfo(target, runner, repo_root, agent_env, reasons, details)
+        _register_agent(target, runner, "tmux", plan, installer_env, statuses, reasons,
+                        launchd_details)
+        _macos_hook_self_test(target, runner, repo_root, agent_env, reasons, details)
+
     return PhaseResult("post-install", worst(statuses or [PASS]), reasons, details)
 
 
@@ -1364,6 +1816,14 @@ def _socket_path(socket_dir: str, name: str) -> str:
     return os.path.join(socket_dir, f"tmux-{os.getuid()}", name)
 
 
+def _measured(path: str) -> str:
+    """The directory as tmux will use it: resolved on macOS, where tmux
+    realpath()s TMUX_TMPDIR and /tmp and /var are links into /private (the
+    Linux measurement is unchanged)."""
+
+    return os.path.realpath(path) if _darwin_host() else path
+
+
 def _short_socket_dir(name: str, env: dict[str, str]) -> str | None:
     """A private ``mkdtemp`` directory whose ``-L`` socket path fits sun_path."""
 
@@ -1373,14 +1833,14 @@ def _short_socket_dir(name: str, env: dict[str, str]) -> str | None:
             candidates.append(root)
     for root in candidates:
         # mkdtemp adds '/' + prefix + 8 random characters.
-        projected = _socket_path(os.path.join(root, "pdfs-" + "x" * 8), name)
+        projected = _socket_path(os.path.join(_measured(root), "pdfs-" + "x" * 8), name)
         if len(projected) > SOCKET_PATH_MAX or not os.path.isdir(root):
             continue
         try:
             socket_dir = tempfile.mkdtemp(prefix="pdfs-", dir=root)
         except OSError:
             continue
-        if len(_socket_path(socket_dir, name)) <= SOCKET_PATH_MAX:
+        if len(_socket_path(_measured(socket_dir), name)) <= SOCKET_PATH_MAX:
             return socket_dir
         shutil.rmtree(socket_dir, ignore_errors=True)
     return None
@@ -1425,8 +1885,11 @@ def smoke_tmux(target, runner, env: dict[str, str]) -> tuple[str, str]:
             shutil.rmtree(socket_dir, ignore_errors=True)
 
 
-def smoke_phase(target, runner, env: dict[str, str] | None = None) -> PhaseResult:
-    cenv = child_env(target, env)
+def smoke_phase(target, runner, env: dict[str, str] | None = None, *,
+                extra_path=None) -> PhaseResult:
+    """``extra_path``: as for :func:`child_env` (macOS: Homebrew's bin)."""
+
+    cenv = child_env(target, env, extra_path=extra_path)
     statuses, reasons, details = [], [], {}
     for label, check in (("zsh", smoke_zsh), ("tmux", smoke_tmux)):
         try:
@@ -1484,9 +1947,35 @@ def _sudo_without_password(runner) -> bool:
     return completed.returncode == 0
 
 
+def _macos_login_shell(zsh: str, plain: str, current_shell: str,
+                       interactive) -> PhaseResult:
+    """chsh on macOS: Directory Services asks for the account's password
+    itself; there is no ``passwd -S`` and no locked-password case to work
+    around with sudo. Without a terminal (``interactive`` None) the command
+    is printed instead. A new Terminal window already starts the new shell."""
+
+    if interactive is None:
+        ui.log(ui.YELLOW(f"zsh is not your login shell; to make it one, run: {plain}"))
+        return PhaseResult("login-shell", SKIPPED,
+                           [f"no terminal to ask for your password; run: {plain}"],
+                           {"shell": current_shell, "command": plain, "system": "darwin"})
+    ui.log(ui.YELLOW("Please type your password if you wish to change the default "
+                     "shell to ZSH"))
+    returncode = interactive(["chsh", "-s", zsh])
+    if returncode != 0:
+        return PhaseResult("login-shell", FAIL,
+                           [f"chsh failed ({returncode}); run: {plain}"],
+                           {"shell": current_shell, "command": plain, "system": "darwin"})
+    ui.log("Successfully changed the default shell; new terminal windows start zsh")
+    return PhaseResult("login-shell", RELOGIN_REQUIRED,
+                       ["open a new terminal window (or log out and back in) for zsh "
+                        "to become the login shell"],
+                       {"shell": zsh, "system": "darwin"})
+
+
 def login_shell_phase(target, runner, *, current_shell: str,
                       allow_change: bool, interactive=None,
-                      checks_passed: bool = True) -> PhaseResult:
+                      checks_passed: bool = True, platform=None) -> PhaseResult:
     """Make zsh the passwd login shell.
 
     ``interactive`` is a callable ``(argv) -> returncode`` that runs attached
@@ -1499,6 +1988,9 @@ def login_shell_phase(target, runner, *, current_shell: str,
     with NOPASSWD sudo) cannot pass chsh's PAM check; they are changed with
     ``sudo -n chsh`` when sudo needs no password, and otherwise get the sudo
     command to run instead of a chsh that cannot succeed.
+
+    On macOS (``platform``) see :func:`_macos_login_shell`; there
+    ``interactive`` None means no terminal.
     """
 
     if Path(current_shell or "").name == "zsh":
@@ -1520,6 +2012,8 @@ def login_shell_phase(target, runner, *, current_shell: str,
         return PhaseResult("login-shell", SKIPPED,
                            [f"smoke-failed; after fixing it run: {plain}"],
                            {"shell": current_shell, "command": plain})
+    if getattr(platform, "is_macos", False):
+        return _macos_login_shell(zsh, plain, current_shell, interactive)
 
     password = password_status(runner, user)
     if password in ("L", "NP") and _sudo_without_password(runner):
@@ -1896,6 +2390,11 @@ def format_summary(results: list[PhaseResult]) -> str:
     if pending_reasons and all(r == REMAPPER_UNSUPPORTED_REASON for r in pending_reasons):
         follow[PENDING_GUI] = ("Ctrl+Super+Left/Right tab switching is unavailable on "
                                "Ubuntu 22.04 (input-remapper 1.4); nothing to rerun.")
+    relogin = [r for r in results if r.status == RELOGIN_REQUIRED]
+    if relogin and all(LAUNCHD_GUI_DOMAIN_UNAVAILABLE in r.reasons for r in relogin):
+        # macOS without a desktop login here (SSH): nothing to log out of.
+        follow[RELOGIN_REQUIRED] = ("Log in to the Mac's desktop to start the tmux "
+                                    "LaunchAgents (see below).")
     for status in _SEVERITY:
         if status in seen and status in follow:
             lines.append("  -> " + follow[status])
@@ -1938,7 +2437,11 @@ def completion_lines(results: list[PhaseResult]) -> list[str]:
         if result.status == AUTH_REQUIRED:
             follow.append(f"{result.phase} needs sign-in: " + "; ".join(result.reasons))
     shell = by_phase.get("login-shell")
-    if shell is not None and shell.status == RELOGIN_REQUIRED:
+    if (shell is not None and shell.status == RELOGIN_REQUIRED
+            and shell.details.get("system") == "darwin"):
+        follow.append("Open a new terminal window (or log out and back in) so zsh "
+                      "becomes your login shell.")
+    elif shell is not None and shell.status == RELOGIN_REQUIRED:
         follow.append("Log out and back in so zsh becomes your login shell.")
     elif (shell is not None and shell.status == SKIPPED
           and shell.details.get("command")):
@@ -1947,13 +2450,22 @@ def completion_lines(results: list[PhaseResult]) -> list[str]:
     post = by_phase.get("post-install")
     if post is not None and "systemd-user-manager-unavailable" in post.reasons:
         follow.append("User services (tmux) start at the next graphical login.")
-    autosave = by_phase.get("tmux-autosave")
-    if autosave is not None and autosave.status == SKIPPED:
-        follow.append("macOS: tmux does not start at login or save every minute yet; "
-                      "save the workspace with prefix + Ctrl-s until then.")
     if packages is not None:
         for name, why in (packages.details.get("tools_not_on_macos") or {}).items():
             follow.append(f"Not installed on macOS: {name}. {why}")
+    if post is not None and LAUNCHD_GUI_DOMAIN_UNAVAILABLE in post.reasons:
+        agents = (post.details.get("launchd") or {}).get("agents") or {}
+        commands = [entry["command"] for entry in agents.values()
+                    if isinstance(entry, dict) and entry.get("command")]
+        follow.append("The tmux LaunchAgents are installed and load at your next login "
+                      "to the Mac's desktop"
+                      + (" (to load them now, run in a Terminal of that session: "
+                         + "; ".join(commands) + ")." if commands else "."))
+    tmux_agent = ((post.details.get("launchd") or {}).get("agents") or {}).get("tmux") \
+        if post is not None else None
+    if isinstance(tmux_agent, dict) and tmux_agent.get("outcome") == "not-restored":
+        follow.append("tmux started without restoring your last snapshot: press prefix + "
+                      f"C-r in tmux to restore it (why: {tmux_agent.get('log')}).")
     gui = by_phase.get("gui")
     if gui is not None and gui.status == PENDING_GUI:
         # 22.04's input-remapper 1.4 can never express the tab chord, so

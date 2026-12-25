@@ -13,6 +13,12 @@ Documentation=man:tmux(1) https://github.com/tmux-plugins/tmux-continuum
 After=graphical-session-pre.target graphical-session.target
 
 [Service]
+# Protect the tmux server's memory from reclaim (swap).  Panes run in their own
+# scopes (bin/tmux-pane-scope, hooked up in tmux/resurrect.conf), so after a
+# restart this cgroup holds only the server.  memory.low works only when every
+# ancestor has it too: app.slice (user manager) and the system-level slices
+# and user manager unit (sudo).
+MemoryLow=512M
 Type=forking
 # The graphical environment comes from the user manager (see After= above);
 # tmux's update-environment refreshes it for panes created after an attach.

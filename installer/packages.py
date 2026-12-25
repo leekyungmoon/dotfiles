@@ -1045,6 +1045,16 @@ def install_claude(ctx: _Ctx, tool_id: str, spec: dict) -> dict:
     def launcher_target() -> Path | None:
         return launcher.resolve() if os.path.lexists(launcher) else None
 
+    if launcher.is_file() and not launcher.is_symlink():
+        # Every installer of Claude Code makes a link here. A file is the
+        # user's own command (one that picks a profile, say), and the vendor's
+        # install would replace it without a copy.
+        result.update(status=SKIPPED, downloaded=False,
+                      plan=f"kept: {launcher} is your own command")
+        if not ctx.dry_run:
+            ctx.log(f"packages: claude-code: {launcher} is your own command; kept as it is "
+                    "(to get the pinned Claude Code there, rename it and run 'dotfiles repair')")
+        return result
     present = _claude_file_ok(binary, artifact) and launcher_target() is not None and \
         launcher_target().parent == binary.parent.resolve()
     result["downloaded"] = not present and not ctx.dry_run

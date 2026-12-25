@@ -30,6 +30,8 @@ MACOS = "macos"
 MACOS_MIN_MAJOR = 15
 SUPPORTED_MACOS_ARCHITECTURES = ("arm64",)
 SYSTEM_VERSION_PLIST = Path("/System/Library/CoreServices/SystemVersion.plist")
+# Homebrew's default prefix; HOMEBREW_PREFIX in the environment overrides it.
+HOMEBREW_PREFIXES = {"arm64": "/opt/homebrew", "amd64": "/usr/local"}
 
 # dpkg architecture -> canonical name. Anything else is unsupported rather than
 # guessed; a wrong guess would download the wrong binary artifacts.
@@ -165,6 +167,26 @@ def detect_architecture() -> str:
     except (OSError, subprocess.SubprocessError):
         return normalize_architecture(os.uname().machine)
     return normalize_architecture(completed.stdout)
+
+
+def current_system() -> str:
+    """``darwin`` on macOS, ``linux`` on Linux (lower-cased uname otherwise)."""
+
+    return os.uname().sysname.strip().lower()
+
+
+def homebrew_prefix(platform: Platform, env: dict[str, str] | None = None) -> Path | None:
+    """Homebrew's prefix for ``platform`` (None off macOS): an absolute
+    ``HOMEBREW_PREFIX`` from the environment, else the architecture's
+    default (/opt/homebrew on Apple silicon, /usr/local on Intel)."""
+
+    if not platform.is_macos:
+        return None
+    env = os.environ if env is None else env
+    declared = (env.get("HOMEBREW_PREFIX") or "").strip()
+    if declared.startswith("/"):
+        return Path(declared.rstrip("/") or "/")
+    return Path(HOMEBREW_PREFIXES.get(platform.architecture, "/opt/homebrew"))
 
 
 def macos_release_supported(release: str) -> bool:

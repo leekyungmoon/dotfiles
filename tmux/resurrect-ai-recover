@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""Check that the Codex/Claude sessions of a restored tmux workspace run,
+and start the ones that do not.
+
+  resurrect-ai-recover                 check the snapshot this tmux server
+                                       restored when it started
+  resurrect-ai-recover --apply         ... and start the sessions that are missing
+  resurrect-ai-recover --snapshot FILE [--apply]
+                                       the same with FILE as the evidence
+
+Run it after a login.  tmux-resurrect restores every pane and types the
+saved `codex resume <id>` or `claude --resume <id>`, but a program can exit
+right away (Codex was seen to when the login had no network yet).  The check
+also fails when the restored snapshot was itself taken while the session was
+shutting down: it then lacks most Codex/Claude sessions of the snapshot
+before it, and that older snapshot is the evidence to pass with --snapshot.
+The exit status is 1 unless every session runs.
+
+A command is typed only into a pane that still exists at the same position,
+in the working directory recorded for it (or one the conversation itself
+started in), and whose foreground process is its own idle shell: no child
+process, nothing typed at the prompt, not in a tmux mode, not the pane a
+client is looking at.  The conversation must have a transcript and must not
+run anywhere already.  Sessions start one at a time, and none starts while
+less than --min-available-gb of memory is available.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+# The checkout is installer-owned source: importing the save hook from it
+# must not leave a __pycache__ there.
+sys.dont_write_bytecode = True
+
+HERE = Path(__file__).resolve().parent
+SNAPSHOT_RE = re.compile(r"^tmux_resurrect_(\d{8}T\d{6})\.txt$")
+SHELLS = {"zsh", "bash", "fish", "sh", "dash", "ksh"}
+# A snapshot was taken during a shutdown when it lacks at least this many
+# Codex/Claude sessions of the snapshot before it, and at least this share.
+MIN_LOST = 2
+MIN_LOST_SHARE = 0.75
+PANE_FORMAT = "\t".join((
+    "#{session_name}", "#{window_index}", "#{pane_index}", "#{pane_id}",
+    "#{pane_pid}", "#{pane_current_command}", "#{pane_in_mode}", "#{pane_dead}",
+    "#{cursor_y}", "#{pane_active}", "#{window_active}", "#{session_attached}",
+    "#{pane_current_path}",
+))
+
+
+def load_hook():
+    """resurrect-ai-session.py: the save hook's proof of what a pane runs."""
+    spec = importlib.util.spec_from_file_location(
+        "resurrect_ai_session", HERE / "resurrect-ai-session.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+HOOK = load_hook()
+
+
+# (kind, conversation ID) when a command is exactly what the save hook writes
+# for a proven session; anything else is never typed anywhere.
+resume_command = HOOK.resume_command
+
+
+def tmux(*args: str, check: bool = True) -> str:
+    completed = subprocess.run(
+        ["tmux", *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if check and completed.returncode != 0:
+        raise RuntimeError(f"tmux {' '.join(args)}: {completed.stderr.strip()}")
+    return completed.stdout
+
+
+def resurrect_dir() -> Path:
+    value = tmux("show-option", "-gqv", "@resurrect-dir", check=False).strip()
+    if not value:
+        data_home = os.environ.get("XDG_DATA_HOME", "")
+        if not data_home.startswith("/"):
+            data_home = str(Path.home() / ".local/share")
+        value = f"{data_home}/tmux/resurrect"
+    return Path(value.replace("$HOME", str(Path.home())).replace("~", str(Path.home()), 1))
+
+
+# --- evidence: what the snapshots recorded ----------------------------------
+
+def ai_rows(path: Path) -> tuple[list[dict[str, str]] | None, int]:
+    """(panes that hold a Codex/Claude resume command, panes that run one).
+
+    The first is None for a snapshot the save hook never finished (a failed
+    save leaves the raw file behind): its AI panes still carry the unproven
+    `ps` text, so only their number is known.
+    """
+    rows: list[dict[str, str]] = []
+    finished, running = True, 0
+    try:
+        text = path.read_bytes().decode("utf-8", errors="replace")
+    except OSError:
+        return None, 0
+    for line in text.splitlines():
+        if not line.startswith("pane\t"):
+            continue
+        fields = line.split("\t")
+        if len(fields) != 11:
+            continue
+        command = fields[10][1:] if fields[10].startswith(":") else fields[10]
+        parsed = resume_command(command) if command else None
+        if parsed is None:
+            if HOOK.saved_command_is_ai(fields[10]):
+                # Raw `ps` text: the hook rewrites or clears every AI command.
+                finished, running = False, running + 1
+            elif fields[9] in ("codex", "claude"):
+                running += 1  # it ran, but its conversation was not proven
+            continue
+        running += 1
+        cwd = fields[7][1:] if fields[7].startswith(":") else fields[7]
+        rows.append({
+            "session": fields[1], "window": fields[2], "pane": fields[5],
+            "cwd": cwd.replace("\\ ", " "), "kind": parsed[0],
+            "id": parsed[1], "command": command, "evidence": path.name,
+        })
+    return (rows if finished else None), running
+
+
+def snapshot_files(directory: Path) -> list[Path]:
+    names = [entry.name for entry in os.scandir(directory) if SNAPSHOT_RE.match(entry.name)]
+    return [directory / name for name in sorted(names)]
+
+
+def restored_snapshot(directory: Path) -> Path | None:
+    """The snapshot this tmux server restored when it started: the newest
+    finished one saved before the server began."""
+    try:
+        started = int(tmux("display-message", "-p", "#{start_time}").strip())
+    except (RuntimeError, ValueError):
+        return None
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime(started))
+    for path in reversed(snapshot_files(directory)):
+        match = SNAPSHOT_RE.match(path.name)
+        if match and match.group(1) < stamp and ai_rows(path)[0] is not None:
+            return path
+    return None
+
+
+def taken_during_shutdown(snapshot: Path, directory: Path) -> tuple[str, int]:
+    """(the finished snapshot before it, sessions of that one it lacks) when
+    `snapshot` lost most Codex/Claude sessions at once, else ("", 0)."""
+    files = snapshot_files(directory)
+    names = [path.name for path in files]
+    if snapshot.name not in names:
+        return "", 0
+    after, running = ai_rows(snapshot)
+    for path in reversed(files[:names.index(snapshot.name)]):
+        before = ai_rows(path)[0]
+        if before is None:
+            continue
+        had = {row["id"] for row in before}
+        gone = (len(had) - running if after is None
+                else len(had - {row["id"] for row in after}))
+        if gone >= MIN_LOST and gone >= math.ceil(MIN_LOST_SHARE * len(had)):
+            return path.name, gone
+        break
+    return "", 0
+
+
+def one_per_pane(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Mark all but the most recently recorded session of each pane."""
+    newest: dict[tuple[str, str, str], dict[str, str]] = {}
+    for row in sorted(rows, key=lambda item: item["evidence"], reverse=True):
+        first = newest.setdefault((row["session"], row["window"], row["pane"]), row)
+        if first is not row:
+            row["skip"] = f"a newer session was recorded in this pane: {first['id'][:8]}"
+    return sorted(rows, key=lambda row: (
+        row["session"], int(row["window"]), int(row["pane"]), row["evidence"]
+    ))
+
+
+def started_in(row: dict[str, str], directory: str) -> bool:
+    """Whether the conversation itself was started in `directory`.
+
+    pane_current_path follows the foreground process, and an agent that
+    changed directory while working leaves a path in the snapshot that is not
+    where its pane's shell sits.  The conversation's own record says where it
+    began: Claude files it under a name made from that directory, Codex
+    writes the directory into the first line of the rollout.
+    """
+    if row["kind"] == "claude":
+        name = re.sub(r"[^A-Za-z0-9]", "-", directory)
+        _, profile = HOOK.resumed_claude(row["command"])
+        return (profile / "projects" / name / f"{row['id']}.jsonl").is_file()
+    payload = HOOK.session_metadata(row["id"], [])
+    return isinstance(payload, dict) and payload.get("cwd") == directory
+
+
+# --- the live server ---------------------------------------------------------
+
+def process_table() -> dict[int, dict]:
+    if HOOK.DARWIN:
+        return darwin_process_table()
+    table: dict[int, dict] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            stat = Path(f"/proc/{entry}/stat").read_text()
+            raw = Path(f"/proc/{entry}/cmdline").read_bytes()
+        except OSError:
+            continue
+        end = stat.rfind(")")
+        fields = stat[end + 2:].split()
+        table[int(entry)] = {
+            "comm": stat[stat.find("(") + 1:end],
+            "ppid": int(fields[1]), "pgrp": int(fields[2]), "tpgid": int(fields[5]),
+            "argv": [item.decode(errors="replace") for item in raw.split(b"\0") if item],
+        }
+    return table
+
+
+def darwin_process_table() -> dict[int, dict]:
+    """The same from libproc (installer/darwin_proc.py); empty, so that no
+    pane is typed into, when it cannot be read."""
+    backend = HOOK.darwin_backend()
+    if backend is None:
+        return {}
+    table: dict[int, dict] = {}
+    for pid in HOOK.darwin_query(backend.all_pids) or []:
+        info = HOOK.darwin_query(backend.bsd_info, pid)
+        if info is not None:  # None: another user's, or gone
+            table[pid] = {
+                "comm": info.comm, "ppid": info.ppid, "pgrp": info.pgid,
+                "tpgid": info.tpgid, "argv": HOOK.darwin_query(backend.argv, pid) or [],
+            }
+    return table
+
+
+def live_panes() -> dict[tuple[str, str, str], dict[str, str]]:
+    panes = {}
+    keys = ("session", "window", "pane", "id", "pid", "command", "in_mode",
+            "dead", "cursor_y", "pane_active", "window_active", "attached", "cwd")
+    for line in tmux("list-panes", "-a", "-F", PANE_FORMAT).splitlines():
+        fields = line.split("\t")
+        if len(fields) == len(keys):
+            panes[(fields[0], fields[1], fields[2])] = dict(zip(keys, fields))
+    return panes
+
+
+def running_ids(table: dict[int, dict], panes) -> dict[str, str]:
+    """Conversation ID -> where it runs, for every live Codex/Claude.
+
+    A conversation counts as running when a Codex/Claude process names it
+    (command line, Claude's session file) or holds it open itself.  Codex's
+    shared app-server keeps a thread loaded after its TUI has gone, so what
+    that server holds says nothing about a TUI and is not counted.
+    """
+    pane_of = {int(pane["pid"]): key for key, pane in panes.items()}
+    running: dict[str, str] = {}
+    for pid, process in table.items():
+        argv = process["argv"]
+        if HOOK.program_kind(argv) is None:
+            continue
+        found = {arg.lower() for arg in argv[1:] if HOOK.UUID_RE.fullmatch(arg)}
+        meta = HOOK.claude_metadata_id(pid)
+        if meta:
+            found.add(meta.lower())
+        if "app-server" not in argv:
+            # None: macOS cannot tell what pid holds open.
+            locks, rollouts = HOOK.open_codex_ids(pid) or ([], [])
+            found.update(value.lower() for value in locks)
+            found.update(value.lower() for _, value in rollouts)
+        ancestor = pid
+        while ancestor not in (0, 1) and ancestor not in pane_of and ancestor in table:
+            ancestor = table[ancestor]["ppid"]
+        key = pane_of.get(ancestor)
+        where = f"{key[0]}:{key[1]}.{key[2]}" if key else f"pid {pid}, outside tmux"
+        for value in found:
+            running.setdefault(value, where)
+    return running
+
+
+def transcript_exists(row: dict[str, str]) -> bool:
+    if row["kind"] == "claude":
+        _, profile = HOOK.resumed_claude(row["command"])
+        return HOOK.claude_transcript_exists(profile, row["id"])
+    return any((Path.home() / ".codex/sessions").glob(f"*/*/*/*{row['id']}.jsonl"))
+
+
+def available_gb() -> float:
+    if HOOK.DARWIN:
+        # The share of memory the kernel can hand out without swapping, by
+        # its own account (what `memory_pressure -Q` prints).
+        done = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.memorystatus_level", "hw.memsize"],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        )
+        numbers = done.stdout.split()
+        if len(numbers) != 2 or not all(number.isdigit() for number in numbers):
+            return 0.0
+        return int(numbers[0]) / 100 * int(numbers[1]) / 1073741824
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) / 1048576
+    return 0.0
+
+
+def prompt_text(pane: dict[str, str]) -> str:
+    """What stands on the cursor line (an empty prompt has no word in it)."""
+    return tmux(
+        "capture-pane", "-p", "-t", pane["id"],
+        "-S", pane["cursor_y"], "-E", pane["cursor_y"], check=False,
+    ).strip()
+
+
+def refusal(row, panes, table, running, prompt_re) -> str | None:
+    """Why this pane must not be typed into, or None."""
+    if row["id"] in running:
+        return f"already running: {running[row['id']]}"
+    pane = panes.get((row["session"], row["window"], row["pane"]))
+    if pane is None:
+        return "no pane at that position"
+    if pane["cwd"] != row["cwd"] and not started_in(row, pane["cwd"]):
+        return f"working directory differs: now {pane['cwd']}"
+    if pane["dead"] != "0" or pane["in_mode"] != "0":
+        return "the pane is dead or in a tmux mode"
+    process = table.get(int(pane["pid"]))
+    if process is None:
+        return "the pane's process cannot be read"
+    children = sorted(p["comm"] for p in table.values() if p["ppid"] == int(pane["pid"]))
+    if process["comm"] not in SHELLS or pane["command"] not in SHELLS:
+        return f"the foreground is not a shell: {pane['command']}"
+    if children or process["pgrp"] != process["tpgid"]:
+        return f"a program is running: {' '.join(children) or pane['command']}"
+    if pane["attached"] != "0" and pane["window_active"] == "1" and pane["pane_active"] == "1":
+        return "a client is looking at the pane"
+    typed = prompt_text(pane)
+    if not prompt_re.fullmatch(typed):
+        return f"text typed at the prompt: {typed[:30]}"
+    if not transcript_exists(row):
+        return "no transcript of the conversation"
+    if row["kind"] == "claude":
+        launcher, _ = HOOK.resumed_claude(row["command"])
+        if not os.access(launcher, os.X_OK):
+            return f"no launcher at {launcher}"
+    elif shutil.which("codex") is None:
+        return "codex is not on PATH"
+    return None
+
+
+def pane_runs(pane_pid: int, conversation_id: str) -> bool:
+    table = process_table()
+    for pid, process in table.items():
+        argv = process["argv"]
+        if (HOOK.program_kind(argv) is not None
+                and conversation_id in (arg.lower() for arg in argv)):
+            ancestor = pid
+            while ancestor not in (0, 1, pane_pid) and ancestor in table:
+                ancestor = table[ancestor]["ppid"]
+            if ancestor == pane_pid:
+                return True
+    return False
+
+
+def start(row, pane, wait: float, settle: float) -> str | None:
+    """Type the command; None when the session is up, else what was seen."""
+    tmux("send-keys", "-t", pane["id"], "-l", row["command"])
+    tmux("send-keys", "-t", pane["id"], "Enter")
+    pane_pid = int(pane["pid"])
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if pane_runs(pane_pid, row["id"]):
+            time.sleep(settle)
+            if pane_runs(pane_pid, row["id"]):
+                return None
+            break
+        time.sleep(0.5)
+    screen = tmux("capture-pane", "-p", "-t", pane["id"], check=False).strip().splitlines()
+    return (screen[-1] if screen else "")[:60]
+
+
+# --- report -------------------------------------------------------------------
+
+def width(text: str) -> int:
+    return sum(2 if ord(char) >= 0x1100 else 1 for char in text)
+
+
+def print_table(rows: list[dict[str, str]]) -> None:
+    header = ("session", "window", "pane", "kind", "id", "snapshot", "result")
+    table = [header] + [(
+        row["session"], row["window"], row["pane"], row["kind"], row["id"],
+        row["evidence"].removeprefix("tmux_resurrect_").removesuffix(".txt"),
+        row["result"],
+    ) for row in rows]
+    sizes = [max(width(line[column]) for line in table) for column in range(6)]
+    for line in table:
+        cells = [cell + " " * (sizes[i] - width(cell)) for i, cell in enumerate(line[:6])]
+        print("  ".join(cells + [line[6]]))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--apply", action="store_true",
+                        help="start the sessions that are missing")
+    parser.add_argument("--check", action="store_true",
+                        help="the default: check the snapshot this server restored")
+    parser.add_argument("--snapshot", action="append", default=[], metavar="FILE",
+                        help="evidence snapshot instead (repeatable; a bare name "
+                             "is looked up in the tmux-resurrect directory)")
+    parser.add_argument("--min-available-gb", type=float, default=3.0,
+                        help="start nothing below this much available memory (default 3)")
+    parser.add_argument("--prompt-regex", default=r"\W*",
+                        help="what an empty prompt line may look like (default: no word)")
+    parser.add_argument("--wait", type=float, default=40.0,
+                        help="seconds to wait for a session to appear (default 40)")
+    parser.add_argument("--settle", type=float, default=8.0,
+                        help="seconds a session must then stay up (default 8)")
+    parser.add_argument("--json", action="store_true", help="print the rows as JSON")
+    args = parser.parse_args()
+
+    directory = resurrect_dir()
+    shutdown_snapshot = 0
+    if args.snapshot:
+        evidence = [
+            path if path.is_absolute() or path.exists() else directory / path
+            for path in map(Path, args.snapshot)
+        ]
+        missing = [str(path) for path in evidence if not path.is_file()]
+        if missing:
+            parser.error(f"no such snapshot: {', '.join(missing)}")
+    else:
+        restored = restored_snapshot(directory)
+        if restored is None:
+            print("no finished snapshot from before this tmux server started", file=sys.stderr)
+            return 1
+        started = int(tmux("display-message", "-p", "#{start_time}").strip())
+        print(f"tmux server started {time.strftime('%F %T', time.localtime(started))}; "
+              f"it restored {restored.name}")
+        before, shutdown_snapshot = taken_during_shutdown(restored, directory)
+        if shutdown_snapshot:
+            print(f"warning: that snapshot lacks {shutdown_snapshot} Codex/Claude sessions "
+                  f"of {before}: it was taken while the session was shutting down; "
+                  f"pass --snapshot {before} to bring them back")
+        evidence = [restored]
+    rows = one_per_pane([row for path in evidence for row in ai_rows(path)[0] or []])
+    prompt_re = re.compile(args.prompt_regex)
+
+    stopped = None
+    for row in rows:
+        if "skip" in row:
+            row["result"] = f"skipped ({row['skip']})"
+            continue
+        panes, table = live_panes(), process_table()
+        running = running_ids(table, panes)
+        if row["id"] in running:
+            here = f"{row['session']}:{row['window']}.{row['pane']}"
+            where = running[row["id"]]
+            row["result"] = "running" + ("" if where == here else f" ({where})")
+            continue
+        reason = stopped or refusal(row, panes, table, running, prompt_re)
+        if not args.apply:
+            row["result"] = "missing" + (f" ({reason})" if reason else "")
+            continue
+        if reason:
+            row["result"] = f"skipped ({reason})"
+            continue
+        free = available_gb()
+        if free < args.min_available_gb:
+            stopped = f"stopped: {free:.1f} GB available < {args.min_available_gb:g} GB"
+            row["result"] = f"skipped ({stopped})"
+            continue
+        pane = panes[(row["session"], row["window"], row["pane"])]
+        seen = start(row, pane, args.wait, args.settle)
+        row["result"] = "started" if seen is None else f"skipped (did not stay up: {seen})"
+        print(f"  {row['session']}:{row['window']}.{row['pane']} {row['kind']} "
+              f"{row['id']} -> {row['result']}", flush=True)
+
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+    else:
+        print_table(rows)
+    up = sum(row["result"].startswith(("running", "started")) for row in rows)
+    print(f"\n{len(rows)} sessions: {up} running, {len(rows) - up} not "
+          f"({available_gb():.1f} GB of memory available)")
+    if shutdown_snapshot:
+        print("RESULT: FAIL - the restored snapshot was taken during a shutdown")
+    elif up != len(rows):
+        print("RESULT: FAIL - not every session is running")
+    else:
+        print(f"RESULT: PASS - all {len(rows)} Codex/Claude sessions are running")
+    return 0 if up == len(rows) and not shutdown_snapshot else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

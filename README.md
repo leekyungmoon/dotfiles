@@ -58,8 +58,10 @@ On a Mac the installer:
 - skips everything GNOME (settings, GNOME Terminal, input-remapper, Chrome) and the JetBrains Mono Nerd Font;
   install the font with `brew install --cask font-jetbrains-mono-nerd-font`.
 
-Starting tmux at login, restoring it, and saving it every minute are not set up on macOS yet
-([#6](https://github.com/leekyungmoon/dotfiles/issues/6)). Until then, save with <kbd>prefix</kbd> <kbd>Ctrl</kbd>+<kbd>s</kbd>.
+Two LaunchAgents start tmux at login, bring the last workspace back (running Codex and Claude sessions
+included) and save it every minute. `dotfiles services` shows them and turns them off or on, and
+`~/.dotfiles/tmux/resurrect-ai-recover` checks after a login that every session came back.
+See [docs/tmux-auto-restore.ko.md](docs/tmux-auto-restore.ko.md).
 
 </p>
 </details>

@@ -1,21 +1,49 @@
 #!/usr/bin/env bash
 # Run the upstream tmux-resurrect save, serialized across the prefix + C-s
-# binding, tmux-resurrect-autosave.timer and tmux.service's stop hook.
+# binding, tmux-resurrect-autosave.timer and tmux.service's stop hook (on
+# macOS: the LaunchAgent running tmux/resurrect-autosave every minute).
 # A save counts only when the post-save AI hook reports success; otherwise the
 # previous "last" snapshot is kept.
 #
 # A save also waits until this tmux server has restored "last": a fresh
 # server (after a crash or re-login) holds only the login session until the
 # restore ran, and saving it would repoint "last" at a nearly empty snapshot.
-# The skip exits with status 75, which tmux-resurrect-autosave.service counts
-# as success.
+# The skip exits with status 75, which tmux-resurrect-autosave.service (and
+# tmux/resurrect-autosave) counts as success.
 #
-# `resurrect-save --pre-restore` / `--post-restore` are the restore hooks
-# (resurrect.conf); they bracket every restore, automatic or prefix + C-r.
+# A save never records a workspace that systemd is tearing down.  When panes
+# run in their own systemd scopes (bin/tmux-pane-scope), the user manager
+# stops those scopes together with tmux.service at shutdown: Codex and Claude
+# get SIGTERM and exit before the stop hook's save looks at them, and that
+# save would replace "last" with a snapshot that has nothing left to resume.
+# So
+#   - while pane scopes are being stopped, the save is skipped;
+#   - while the user manager is shutting down (or, in the stop hook, when
+#     systemd cannot be asked), a snapshot that lost a Codex/Claude session of
+#     "last" is discarded: the AI hook compares the two before upstream
+#     repoints "last".
+# "last" then stays the newest snapshot taken while the sessions were alive,
+# at most one autosave interval old.  A session the user ended is dropped by
+# the next ordinary save, as before.
+#
+# The stop hook (tmux.service ExecStop=) is recognised by SERVICE_RESULT, which
+# systemd sets only for ExecStop= and ExecStopPost= commands.
+#
+# `resurrect-save --pre-restore` / `--pre-processes` / `--post-restore` are
+# restore hooks (resurrect.conf); they bracket every restore, automatic or
+# prefix + C-r.
 set -euo pipefail
 umask 077
 # Keep the caller's PATH first (same tmux as the server); add usual fallbacks.
 export PATH="${PATH:+$PATH:}$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+if [[ $(uname -s) == Darwin ]]; then
+    # launchd's default PATH has no Homebrew: Apple silicon keeps it in
+    # /opt/homebrew (an Intel Mac's /usr/local is already listed above).
+    export PATH="$PATH:/opt/homebrew/bin:/opt/homebrew/sbin"
+    # macOS tar (bsdtar) would store extended attributes as AppleDouble "._*"
+    # entries in pane_contents.tar.gz.
+    export COPYFILE_DISABLE=1
+fi
 
 SKIPPED=75
 BOOTSTRAP=__continuum_startup
@@ -48,7 +76,40 @@ pre_restore() {
     tmux rename-session -t "=$BOOTSTRAP" "$BOOTSTRAP_RESTORING"
 }
 
+# The snapshot directory, in $state_dir: tmux.conf always sets
+# @resurrect-dir. Without it, use XDG data. Unlike upstream's helpers.sh,
+# never fall back to ~/.tmux/resurrect: ~/.tmux links into the dotfiles
+# checkout, and snapshots hold terminal scrollback that must never land in
+# the repository.
+find_state_dir() {
+    local data_home
+    state_dir=$(tmux show-option -gqv @resurrect-dir)
+    if [[ -z $state_dir ]]; then
+        data_home=${XDG_DATA_HOME:-}
+        [[ $data_home == /* ]] || data_home=$HOME/.local/share
+        state_dir=$data_home/tmux/resurrect
+    fi
+    state_dir=${state_dir//'$HOME'/"$HOME"}
+    if [[ $state_dir == *'$HOSTNAME'* ]]; then
+        state_dir=${state_dir//'$HOSTNAME'/"$(hostname)"}
+    fi
+    state_dir=${state_dir//'~'/"$HOME"}
+}
+
+# The restore has typed the resume commands of the snapshot's Codex/Claude
+# conversations; until a save has seen one running, saves keep its command
+# (resurrect-ai-session.py, carry_over).
+await_conversations() {
+    local hook
+    hook=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/resurrect-ai-session.py
+    find_state_dir
+    if [[ -x $hook && -f $state_dir/last ]]; then
+        "$hook" --restored "$state_dir/last" || true
+    fi
+}
+
 post_restore() {
+    await_conversations
     if tmux has-session -t "=$BOOTSTRAP_RESTORING" 2>/dev/null; then
         if tmux list-sessions -F '#{session_name}' | grep -qvx -- "$BOOTSTRAP_RESTORING"; then
             tmux kill-session -t "=$BOOTSTRAP_RESTORING"
@@ -71,12 +132,139 @@ restore_settled() {
     return 1
 }
 
+# systemd's view of a teardown, one word on stdout:
+#   panes     pane scopes (tmux-pane-<n>-<pid>.scope, bin/tmux-pane-scope) are
+#             being stopped: the programs in the panes were sent SIGTERM
+#   stopping  the user manager is shutting down (shutdown, reboot, logout)
+#   unknown   systemd could not be asked
+#   no        neither
+# Shells ignore SIGTERM, so a stopped pane scope stays "deactivating" until
+# tmux hangs the pane up or systemd's stop timeout expires: long enough for a
+# save that started at the same moment to see it.
+teardown_state() {
+    local units state
+    if ! command -v systemctl >/dev/null 2>&1 ||
+        ! units=$(systemctl --user list-units --no-legend --plain \
+            --state=deactivating 'tmux-pane-*.scope' 2>/dev/null); then
+        echo unknown
+        return 0
+    fi
+    if [[ -n $units ]]; then
+        echo panes
+        return 0
+    fi
+    state=$(systemctl --user is-system-running 2>/dev/null) || true
+    case $state in
+        stopping) echo stopping ;;
+        initializing | starting | running | degraded | maintenance) echo no ;;
+        *) echo unknown ;;
+    esac
+}
+
+# The restored panes exist and tmux-resurrect is about to start their
+# programs (Codex, Claude, editors): move the panes into their own scopes
+# first (bin/tmux-pane-scope), so what those programs allocate is never
+# charged to tmux.service.  The restore waits for this.
+pre_processes() {
+    local tool="$HOME/.dotfiles/bin/tmux-pane-scope"
+    [ -x "$tool" ] || return 0
+    "$tool" sweep --during-restore </dev/null >/dev/null 2>&1 || true
+}
+
+# After the restore, sweep again for programs that started late; the
+# autosave service sweeps every minute after that.
+sweep_panes() {
+    local tool="$HOME/.dotfiles/bin/tmux-pane-scope"
+    [ -x "$tool" ] || return 0
+    ( "$tool" sweep || true; sleep 15; "$tool" sweep || true ) </dev/null >/dev/null 2>&1 &
+}
+
+# Take the save lock on fd 9 (the open operation.lock) without waiting:
+# returns 0 when held, 75 when another save holds it, 1 (after saying why)
+# when no lock can be taken.  Every helper takes flock(2) on the open file
+# description fd 9 refers to, so the lock outlives the helper and is released
+# only when this script and every child that inherited fd 9 have exited.
+#   flock -n 9         util-linux (Linux); any failure counts as busy, as
+#                      `flock -n 9 || exit 0` always did.
+#   lockf -s -t 0 9    macOS 15 and later (FreeBSD's descriptor mode):
+#                      0 held, 75 busy, 64 when this lockf has no descriptor
+#                      mode (macOS 14 and older), anything else an error.
+#   python3            fcntl.flock(9, LOCK_EX | LOCK_NB) otherwise.
+# A tool that is missing, or a stand-in that exits 127 (command not found),
+# is skipped.  Without any of them the save fails loudly: a silent exit 0
+# would report a save that never happened.
+lock_operation_fd() {
+    local status output lock=$state_dir/operation.lock
+    if command -v flock >/dev/null 2>&1; then
+        status=0
+        flock -n 9 || status=$?
+        case $status in
+            0) return 0 ;;
+            127) ;;
+            *) return 75 ;;
+        esac
+    fi
+    if command -v lockf >/dev/null 2>&1; then
+        status=0
+        output=$(lockf -s -t 0 9 2>&1) || status=$?
+        case $status in
+            0 | 75) return "$status" ;;
+            64 | 127) ;;
+            *)
+                printf 'tmux-resurrect: cannot lock %s (lockf exit status %s): %s\n' \
+                    "$lock" "$status" "$output" >&2
+                return 1
+                ;;
+        esac
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        status=0
+        python3 -I -c '
+import fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(75)
+except OSError as error:
+    sys.stderr.write("tmux-resurrect: flock on fd 9: %s\n" % error)
+    sys.exit(1)
+' || status=$?
+        case $status in
+            0 | 75) return "$status" ;;
+            127) ;;
+            *)
+                printf 'tmux-resurrect: cannot lock %s (python3 exit status %s)\n' \
+                    "$lock" "$status" >&2
+                return 1
+                ;;
+        esac
+    fi
+    printf 'tmux-resurrect: cannot lock %s: no flock, lockf or python3 found; nothing saved.\n' \
+        "$lock" >&2
+    return 1
+}
+
 case ${1:-} in
     --pre-restore) pre_restore; exit 0 ;;
-    --post-restore) post_restore; exit 0 ;;
+    --pre-processes) pre_processes; exit 0 ;;
+    --post-restore) post_restore; sweep_panes; exit 0 ;;
+    # For the AI hook: a teardown that began while the save was running.
+    --teardown-state) teardown_state; exit 0 ;;
     '') ;;
-    *) printf 'usage: %s [--pre-restore|--post-restore]\n' "$0" >&2; exit 2 ;;
+    *) printf 'usage: %s [--pre-restore|--pre-processes|--post-restore]\n' "$0" >&2; exit 2 ;;
 esac
+
+# Set when systemd runs this as a unit's stop hook (see the header).
+stop_hook=${SERVICE_RESULT:+1}
+
+# Do not save: say why and keep "last".  For the stop hook this is a success:
+# an ExecStop= line without "-" that fails marks the unit failed and skips the
+# kill-server after it.
+skip() {
+    printf '%s\n' "$@" >&2
+    [[ -z $stop_hook ]] || exit 0
+    exit "$SKIPPED"
+}
 
 tmux has-session
 
@@ -99,37 +287,43 @@ if [[ ! -x $save_script ]]; then
     exit 1
 fi
 
-# Snapshot directory: tmux.conf always sets @resurrect-dir. Without it, use XDG
-# data. Unlike upstream's helpers.sh, never fall back to ~/.tmux/resurrect:
-# ~/.tmux links into the dotfiles checkout, and snapshots hold terminal
-# scrollback that must never land in the repository.
-state_dir=$(tmux show-option -gqv @resurrect-dir)
-if [[ -z $state_dir ]]; then
-    data_home=${XDG_DATA_HOME:-}
-    [[ $data_home == /* ]] || data_home=$HOME/.local/share
-    state_dir=$data_home/tmux/resurrect
-fi
-state_dir=${state_dir//'$HOME'/"$HOME"}
-if [[ $state_dir == *'$HOSTNAME'* ]]; then
-    state_dir=${state_dir//'$HOSTNAME'/"$(hostname)"}
-fi
-state_dir=${state_dir//'~'/"$HOME"}
-[[ $state_dir == /* ]]
+find_state_dir
+# (Spelled out: bash 3.2, macOS's /bin/bash, does not stop at a failing [[ ]]
+# under set -e, and a relative directory would put snapshots in the cwd.)
+[[ $state_dir == /* ]] || {
+    printf 'tmux-resurrect: @resurrect-dir is not an absolute path: %s\n' "$state_dir" >&2
+    exit 1
+}
 mkdir -p -- "$state_dir"
-chmod 700 -- "$state_dir"
+# (No "--": macOS's chmod takes one after the mode for a file name and fails;
+# the path is absolute, so it is never read as an option.)
+chmod 700 "$state_dir"
 
 exec 9>"$state_dir/operation.lock"
-flock -n 9 || exit 0
+lock_status=0
+lock_operation_fd || lock_status=$?
+case $lock_status in
+    0) ;;
+    75) exit 0 ;;  # another save is running now
+    *) exit 1 ;;
+esac
 
 previous=$(readlink -- "$state_dir/last" || true)
 previous_path=$previous
 [[ -z $previous || $previous == /* ]] || previous_path=$state_dir/$previous
 if [[ -n $previous && -f $previous_path ]] && ! restore_settled; then
-    printf '%s\n' \
-        'tmux-resurrect: this tmux server has not restored the last snapshot yet; save skipped, previous snapshot kept.' \
-        "Restore it with prefix + C-r, or keep the current state instead: tmux set-option -g $RESTORE_STATE_OPTION on" >&2
-    exit "$SKIPPED"
+    skip 'tmux-resurrect: this tmux server has not restored the last snapshot yet; save skipped, previous snapshot kept.' \
+        "Restore it with prefix + C-r, or keep the current state instead: tmux set-option -g $RESTORE_STATE_OPTION on"
 fi
+
+# Never record a teardown (see the header).  keep_ai: the AI hook must discard
+# a snapshot that lost a Codex/Claude session of "last".
+keep_ai=
+case $(teardown_state) in
+    panes) skip 'tmux-resurrect: systemd is stopping the tmux panes (shutdown or logout); save skipped, previous snapshot kept.' ;;
+    stopping) keep_ai=1 ;;
+    unknown) keep_ai=$stop_hook ;;
+esac
 
 # Upstream filenames have one-second precision; never overwrite a prior save.
 while [[ -e "$state_dir/tmux_resurrect_$(date +%Y%m%dT%H%M%S).txt" ]]; do
@@ -139,21 +333,48 @@ TMUX_RESURRECT_HOOK_OK=$(mktemp "$state_dir/.hook-ok.XXXXXXXX")
 export TMUX_RESURRECT_HOOK_OK
 trap 'rm -f -- "$TMUX_RESURRECT_HOOK_OK"' EXIT
 
-save_status=0
-"$save_script" quiet || save_status=$?
+# For the AI hook (resurrect-ai-session.py): the snapshot "last" points at,
+# whether losing one of its AI sessions discards the new snapshot outright,
+# and how to ask about a teardown that begins during this save.
+unset TMUX_RESURRECT_PREVIOUS
+[[ -z $previous || ! -f $previous_path ]] || export TMUX_RESURRECT_PREVIOUS=$previous_path
+export TMUX_RESURRECT_KEEP_AI=$keep_ai
+self=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$(basename -- "${BASH_SOURCE[0]}")
+export TMUX_RESURRECT_TEARDOWN_QUERY=$self
 
-# Upstream does not propagate hook errors; require a fresh successful hook.
-if [[ $save_status -ne 0 || ! -s $TMUX_RESURRECT_HOOK_OK ]]; then
+restore_previous_last() {
     if [[ -n $previous ]]; then
         ln -sfn -- "$previous" "$state_dir/last"
     else
         rm -f -- "$state_dir/last"
     fi
+}
+# save.sh repoints "last" before the checks below.  A stop meanwhile (logout,
+# launchctl bootout, the autosave watchdog, systemd stopping the service)
+# must not leave it on an unverified snapshot.  bash runs this trap once the
+# running save.sh has exited; a signal to the whole process group ends
+# save.sh too.
+trap 'restore_previous_last
+printf "%s\n" "tmux-resurrect: save interrupted; previous snapshot preserved." >&2
+exit 1' TERM INT HUP
+
+save_status=0
+"$save_script" quiet || save_status=$?
+
+# Upstream does not propagate hook errors; require a fresh successful hook.
+if [[ $save_status -ne 0 || ! -s $TMUX_RESURRECT_HOOK_OK ]]; then
+    restore_previous_last
     printf '%s\n' 'tmux-resurrect save or AI metadata hook failed; previous snapshot preserved.' >&2
     exit 1
 fi
+if [[ $(<"$TMUX_RESURRECT_HOOK_OK") == kept-previous* ]]; then
+    # The hook put the bytes of "last" into the new file, so upstream found
+    # nothing changed, deleted the file and left "last" alone.
+    skip 'tmux-resurrect: Codex/Claude sessions of the last snapshot ended while systemd is shutting down; new snapshot discarded, previous snapshot kept.'
+fi
 current=$(readlink -- "$state_dir/last")
 test -s "$state_dir/$current"
+trap - TERM INT HUP
 # This server's state is now what "last" holds, so later saves may follow.
 tmux set-option -g "$RESTORE_STATE_OPTION" on
 tmux set-option -g @continuum-save-last-timestamp "$(date +%s)"

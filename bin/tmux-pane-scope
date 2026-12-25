@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""Run each tmux pane in a systemd scope of its own, outside tmux.service.
+
+tmux forks every pane from the server, so every program started in tmux
+shares the server's cgroup (tmux.service).  Then nothing can protect the
+server alone from swap (MemoryLow= in tmux.service), and systemd-oomd sees
+one big cgroup and stops the whole tmux under memory pressure.  This tool
+moves each pane's processes into a transient scope in app-tmuxpanes.slice,
+named tmux-pane-<pane number>-<pane pid>.scope (tmux/resurrect-save watches
+for that name at shutdown):
+
+  tmux-pane-scope hook PANE_PID [PANE_ID]   move one new pane
+  tmux-pane-scope sweep [--during-restore] [--dry-run]
+                                            move every pane still in the server's cgroup
+  tmux-pane-scope status                    where the server and the panes are
+
+When it runs:
+- hook: tmux/resurrect.conf runs it right after a window, pane or session is
+  created, before the first program in the pane allocates memory.  It waits
+  until tmux-resurrect has finished a restore (@tmux-restore-complete "on"):
+  moving panes while a restore still builds them broke the restored layout.
+- sweep --during-restore: tmux/resurrect-save, once tmux-resurrect has built
+  the restored panes and is about to start their programs (Codex, Claude).
+- sweep: after a restore, and after every autosave (once a minute), for
+  anything the others missed, such as a respawned pane.  It also moves
+  processes that left their pane (prompt daemons such as gitstatusd
+  re-parent to the user manager), one scope per process tree; tmux's own
+  short-lived jobs (status #(), run-shell, popups) stay with the server.
+
+Only the server that tmux.service started is touched: it listens on the
+default socket, runs in tmux.service's cgroup and carries the unit's
+INVOCATION_ID.  Any other tmux server (one started by hand, a test server)
+is left alone, and so is everything when systemctl or busctl is missing.
+
+Only processes still in the server's cgroup are moved; anything a pane
+already put elsewhere (systemd-run, other services) stays where it is.
+Moving a process does not move memory it already has: that stays charged
+to the server's cgroup until it is freed, which is why panes are moved
+before their programs start.
+
+Undo: remove the pane hooks and the --pre-processes hook from
+tmux/resurrect.conf and the ExecStartPost= sweep from
+tmux-resurrect-autosave.service; new panes then stay in tmux.service.
+Panes already moved keep working the same (systemd does not move them back
+into a unit that is not delegated), and a tmux restart starts over.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+SERVER_UNIT = 'tmux.service'
+SLICE = 'app-tmuxpanes.slice'
+CG_ROOT = '/sys/fs/cgroup'
+
+
+def run(cmd, env=None):
+    """subprocess.run that reports a missing program as exit status 127."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, env=env)
+    except OSError as error:
+        return subprocess.CompletedProcess(cmd, 127, '', str(error))
+
+
+def tmux(args, sock):
+    env = {k: v for k, v in os.environ.items() if k not in ('TMUX', 'TMUX_PANE')} if sock else None
+    return run(['tmux'] + (['-L', sock] if sock else []) + args, env)
+
+
+def cgroup_of(pid):
+    try:
+        with open(f'/proc/{pid}/cgroup') as f:
+            for line in f:
+                if line.startswith('0::'):
+                    return line[3:].strip()
+    except OSError:
+        pass
+    return None
+
+
+def environ_value(pid, name):
+    """NAME from the environment the process started with, or None."""
+    try:
+        with open(f'/proc/{pid}/environ', 'rb') as f:
+            items = f.read().split(b'\0')
+    except OSError:
+        return None
+    prefix = name.encode() + b'='
+    for item in items:
+        if item.startswith(prefix):
+            return item[len(prefix):].decode(errors='replace')
+    return None
+
+
+def ppid_map():
+    m = {}
+    for d in os.listdir('/proc'):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f'/proc/{d}/stat') as f:
+                s = f.read()
+            m[int(d)] = int(s[s.rindex(')') + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            pass
+    return m
+
+
+def descendants(root, pmap):
+    kids = {}
+    for p, pp in pmap.items():
+        kids.setdefault(pp, []).append(p)
+    out, stack, seen = [], [root], set()
+    while stack:
+        p = stack.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        out.append(p)
+        stack.extend(kids.get(p, []))
+    return out
+
+
+def busctl(*args):
+    return run(['busctl', '--user', 'call', 'org.freedesktop.systemd1',
+                '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', *args])
+
+
+def start_scope(name, pids, desc):
+    return busctl('StartTransientUnit', 'ssa(sv)a(sa(sv))', name, 'fail', '4',
+                  'PIDs', 'au', str(len(pids)), *map(str, pids),
+                  'Slice', 's', SLICE,
+                  'Description', 's', desc,
+                  'CollectMode', 's', 'inactive-or-failed',
+                  '0')
+
+
+def server_info(sock):
+    """(pid, cgroup, socket path) of the tmux server, or None."""
+    r = tmux(['display-message', '-p', '#{pid}\t#{socket_path}'], sock)
+    pid, _, socket_path = r.stdout.strip().partition('\t')
+    if r.returncode != 0 or not pid.isdigit():
+        return None
+    return int(pid), cgroup_of(int(pid)), socket_path
+
+
+def unit_properties(unit):
+    r = run(['systemctl', '--user', 'show', unit, '-p', 'ControlGroup', '-p', 'InvocationID'])
+    if r.returncode != 0:
+        return {}
+    return dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
+
+
+def managed(server_pid, server_cg, socket_path):
+    """Whether this is the server tmux.service started (see the docstring).
+
+    Panes inherit INVOCATION_ID from the server, so a tmux started inside a
+    pane carries it too; the socket and the cgroup tell that one apart.
+    """
+    if os.path.basename(socket_path) != 'default' or not server_cg:
+        return False
+    props = unit_properties(SERVER_UNIT)
+    invocation = props.get('InvocationID', '')
+    return (props.get('ControlGroup') == server_cg and invocation != ''
+            and environ_value(server_pid, 'INVOCATION_ID') == invocation)
+
+
+def restore_done(sock):
+    """resurrect-save sets @tmux-restore-complete to "on" once tmux-resurrect
+    has finished restoring (and after a save that needed no restore)."""
+    r = tmux(['show-option', '-gqv', '@tmux-restore-complete'], sock)
+    return r.stdout.strip() == 'on'
+
+
+def unit_name(pane_id, pane_pid):
+    num = (pane_id or '').lstrip('%') or 'x'
+    return f'tmux-pane-{num}-{pane_pid}.scope'
+
+
+def move_tree(pane_pid, pane_id, server_cg, pmap, dry):
+    tree = [p for p in descendants(pane_pid, pmap) if cgroup_of(p) == server_cg]
+    if not tree:
+        return 'already outside', 0
+    if dry:
+        return 'would move', len(tree)
+    name = unit_name(pane_id, pane_pid)
+    r = start_scope(name, tree, f'tmux pane {pane_id or pane_pid}')
+    if r.returncode != 0:
+        # name taken (a hook and a sweep raced) or a process exited: retry once
+        # under a fresh name with the processes that are still in the server.
+        alive = [p for p in tree if cgroup_of(p) == server_cg]
+        if alive:
+            r = start_scope(name.replace('.scope', f'-{int(time.time())}.scope'), alive,
+                            f'tmux pane {pane_id or pane_pid}')
+    return ('moved' if r.returncode == 0 else 'failed: ' + r.stderr.strip()[:120]), len(tree)
+
+
+def comm(pid):
+    try:
+        with open(f'/proc/{pid}/comm') as f:
+            return re.sub(r'[^A-Za-z0-9_]', '_', f.read().strip())[:24] or 'proc'
+    except OSError:
+        return 'proc'
+
+
+def move_strays(procs, pmap):
+    """One scope per process tree (root = a stray whose parent is not a
+    stray), so unrelated leftovers do not share one cgroup: systemd-oomd
+    stops a whole cgroup."""
+    pset = set(procs)
+    failed = 0
+    for root in [p for p in procs if pmap.get(p) not in pset]:
+        group = [q for q in descendants(root, pmap) if q in pset]
+        r = start_scope(f'tmux-stray-{comm(root)}-{root}.scope', group,
+                        f'process that left its tmux pane (root {root})')
+        if r.returncode != 0 and any(os.path.exists(f'/proc/{q}') for q in group):
+            failed += 1
+            print(f'stray {root}: {r.stderr.strip()[:120]}', file=sys.stderr)
+    return failed
+
+
+def cmd_hook(a):
+    # Runs from a tmux hook for every new pane: never fail loudly.
+    info = server_info(a.socket_name)
+    if info is None or not a.pane_pid.isdigit():
+        return 0
+    if not managed(*info) or not restore_done(a.socket_name):
+        return 0
+    res, _ = move_tree(int(a.pane_pid), a.pane_id, info[1], ppid_map(), False)
+    if not res.startswith(('moved', 'already')):
+        print(f'tmux-pane-scope: {a.pane_id} {res}', file=sys.stderr)
+        return 1
+    return 0
+
+
+def panes(sock):
+    r = tmux(['list-panes', '-a', '-F', '#{pane_pid} #{pane_id}'], sock)
+    return [(int(p), i) for p, i in (line.split() for line in r.stdout.splitlines())]
+
+
+def cmd_sweep(a):
+    info = server_info(a.socket_name)
+    if info is None:
+        print(json.dumps({'skipped': 'no tmux server'}))
+        return 0
+    server_pid, server_cg, socket_path = info
+    if not managed(server_pid, server_cg, socket_path):
+        print(json.dumps({'skipped': f'not the tmux server {SERVER_UNIT} started'}))
+        return 0
+    if not a.during_restore and not restore_done(a.socket_name):
+        print(json.dumps({'skipped': 'restore not complete'}))
+        return 0
+    pmap = ppid_map()
+    moved = failed = procs = 0
+    for pane_pid, pane_id in panes(a.socket_name):
+        res, n = move_tree(pane_pid, pane_id, server_cg, pmap, a.dry_run)
+        if res in ('moved', 'would move'):
+            moved += 1
+            procs += n
+        elif res.startswith('failed'):
+            failed += 1
+            print(f'{pane_id}: {res}', file=sys.stderr)
+    # Strays: processes in the server's cgroup whose ancestry no longer
+    # reaches the server (re-parented to the user manager, e.g. gitstatusd).
+    # Anything still under the server is a pane (handled above) or one of
+    # tmux's own jobs (status #(), run-shell, popups), which stay put.
+    pmap = ppid_map()
+    strays = []
+    for p in read_procs(server_cg):
+        q, seen = p, 0
+        while q not in (0, 1, server_pid) and seen < 64:
+            q, seen = pmap.get(q, 0), seen + 1
+        if q != server_pid:
+            strays.append(p)
+    if strays and not a.dry_run:
+        failed += move_strays(strays, pmap)
+    left = [p for p in read_procs(server_cg) if p != server_pid]
+    out = {'strays': len(strays), 'panes_moved' if not a.dry_run else 'panes_to_move': moved,
+           'processes': procs, 'failed': failed,
+           'left_in_server_cgroup': len(left)}
+    print(json.dumps(out))
+    return 1 if failed else 0
+
+
+def read_procs(cg):
+    try:
+        with open(f'{CG_ROOT}{cg}/cgroup.procs') as f:
+            return [int(x) for x in f.read().split()]
+    except OSError:
+        return []
+
+
+def read_val(cg, name):
+    try:
+        with open(f'{CG_ROOT}{cg}/{name}') as f:
+            v = f.read().strip()
+        return int(v) if v.isdigit() else v
+    except OSError:
+        return None
+
+
+def mib(v):
+    return round(v / 1048576) if isinstance(v, int) else v
+
+
+def cmd_status(a):
+    info = server_info(a.socket_name)
+    if info is None:
+        print('tmux-pane-scope: no tmux server', file=sys.stderr)
+        return 1
+    server_pid, server_cg, socket_path = info
+    ps = panes(a.socket_name)
+    inside = sum(1 for p, _ in ps if cgroup_of(p) == server_cg)
+    procs = read_procs(server_cg)
+    out = {'server_pid': server_pid, 'server_cgroup': server_cg,
+           'managed': managed(server_pid, server_cg, socket_path),
+           'server_cgroup_processes': len(procs),
+           'server_cgroup_mem_MiB': mib(read_val(server_cg, 'memory.current')),
+           'server_cgroup_swap_MiB': mib(read_val(server_cg, 'memory.swap.current')),
+           'server_cgroup_swap_max': read_val(server_cg, 'memory.swap.max'),
+           'server_cgroup_low': read_val(server_cg, 'memory.low'),
+           'panes': len(ps), 'panes_in_server_cgroup': inside,
+           'panes_in_scopes': len(ps) - inside}
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('-L', '--socket-name', help='tmux socket name (default server if omitted)')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    h = sub.add_parser('hook')
+    h.add_argument('pane_pid')
+    h.add_argument('pane_id', nargs='?')
+    s = sub.add_parser('sweep')
+    s.add_argument('--dry-run', action='store_true')
+    s.add_argument('--during-restore', action='store_true',
+                   help='do not wait for the restore to complete (its panes are built)')
+    sub.add_parser('status')
+    a = ap.parse_args(argv)
+    return {'hook': cmd_hook, 'sweep': cmd_sweep, 'status': cmd_status}[a.cmd](a)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
