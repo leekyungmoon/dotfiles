@@ -2,6 +2,10 @@
 """Enrich a tmux-resurrect snapshot with proven Codex/Claude resume IDs.
 
 resurrect-ai-session.py STATE_FILE    tmux-resurrect's post-save-layout hook
+resurrect-ai-session.py --restored STATE_FILE
+                                      after a restore of that snapshot: its
+                                      conversations wait to be seen running
+                                      (see carry_over)
 resurrect-ai-session.py --self-test   exit 0 when process inspection works on
                                       this platform, else 1 with the reason
 
@@ -32,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Callable, Iterable
 import unicodedata
 
@@ -45,7 +50,9 @@ ROLLOUT_UUID_RE = re.compile(
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$"
 )
 SESSION_META_MAX_BYTES = 64 * 1024
-SAFE_OPTION_VALUE_RE = re.compile(r"[A-Za-z0-9_.:@/+\[\]-]{1,128}")
+# Server option: conversations the last restore typed into their panes and no
+# save has seen running yet (carry_over).
+PENDING_OPTION = "@tmux-ai-pending"
 # Line types tmux-resurrect's save.sh writes.
 ROW_TYPES = {"pane", "window", "state", "grouped_session"}
 # First word of the marker when the previous snapshot was kept instead.
@@ -294,11 +301,69 @@ def codex_resume_id(argv: list[str]) -> str | None:
     return session_id if found_resume else None
 
 
+# How many values each option of Claude Code takes (`claude --help`, 2.1.358):
+# "" none, "1" one, "?" at most one, "+" one or more. An option's values must
+# be told from a prompt, which a resume never sends again.
+CLAUDE_OPTIONS: dict[str, str] = {
+    **dict.fromkeys((
+        "--allow-account-switch", "--allow-dangerously-skip-permissions",
+        "--ax-screen-reader", "--bare", "--bg", "--background", "--brief",
+        "--chrome", "-c", "--continue", "--dangerously-skip-permissions",
+        "--desktop", "--disable-slash-commands",
+        "--exclude-dynamic-system-prompt-sections", "--fork-session",
+        "--forward-subagent-text", "-h", "--help", "--ide",
+        "--include-hook-events", "--include-partial-messages", "--no-chrome",
+        "--no-session-persistence", "-p", "--print", "--replay-user-messages",
+        "--restricted", "--safe-mode", "--strict-mcp-config", "--tmux",
+        "--verbose", "-v", "--version",
+    ), ""),
+    **dict.fromkeys((
+        "--agent", "--agents", "--append-system-prompt", "--autocompact",
+        "--debug-file", "--effort", "--environment", "--fallback-model",
+        "--input-format", "--json-schema", "--max-budget-usd", "--model",
+        "-n", "--name", "--output-format", "--permission-mode",
+        "--permission-prompts", "--plugin-dir", "--plugin-url",
+        "--remote-control-session-name-prefix", "--session-id",
+        "--setting-sources", "--settings", "--system-prompt",
+        "--system-prompt-snapshot",
+    ), "1"),
+    **dict.fromkeys((
+        "--cloud", "-d", "--debug", "--from-pr", "--prompt-suggestions",
+        "--remote-control", "-r", "--resume", "--teleport", "-w", "--worktree",
+    ), "?"),
+    **dict.fromkeys((
+        "--add-dir", "--allowedTools", "--allowed-tools", "--betas",
+        "--disallowedTools", "--disallowed-tools", "--file", "--mcp-config",
+        "--tools",
+    ), "+"),
+}
+# Left out of the resume command: they choose or create the conversation,
+# which --resume <id> names, or fetch something once.
+CLAUDE_SESSION_OPTIONS = frozenset((
+    "-r", "--resume", "-c", "--continue", "--session-id", "--fork-session",
+    "--from-pr", "--teleport", "-w", "--worktree", "--tmux", "--file",
+))
+# Never given again without the user, who may not even be there after a
+# reboot: the resumed session asks for permission like any other.
+CLAUDE_BYPASS_OPTIONS = frozenset((
+    "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
+))
+# Not a conversation that a pane could take up again.
+CLAUDE_ONE_SHOT_OPTIONS = frozenset((
+    "-p", "--print", "--bg", "--background", "--cloud", "--desktop",
+    "--environment", "--no-session-persistence", "-h", "--help", "-v",
+    "--version",
+))
+
+
 def claude_resume_id(argv: list[str]) -> str | None:
+    """The conversation argv names, when it names exactly one."""
     found: set[str] = set()
     for index, arg in enumerate(argv[1:], start=1):
         if arg == "--":
             break
+        if arg == "--fork-session":
+            return None  # the conversation is a new one, not the one named
         if arg in {"--resume", "-r"} and index + 1 < len(argv):
             candidate = argv[index + 1]
             if UUID_RE.fullmatch(candidate):
@@ -310,6 +375,89 @@ def claude_resume_id(argv: list[str]) -> str | None:
     return next(iter(found)) if len(found) == 1 else None
 
 
+def claude_flags(argv: list[str]) -> list[str] | None:
+    """The options to resume a Claude session with, or None when argv does
+    not tell.
+
+    Everything the user started it with is kept: leaving out one of
+    --disallowedTools, --permission-mode, --tools, --setting-sources,
+    --strict-mcp-config ... would give the resumed session rights the user
+    had taken away. Only what names the conversation, a prompt and the
+    permission bypasses are left out. An option this table does not know is
+    kept as well, unless the word after it could be its value or a prompt:
+    then nothing is resumed, rather than something else.
+    """
+    kept: list[str] = []
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        index += 1
+        if arg == "--":
+            break  # only a prompt follows
+        if not arg.startswith("-"):
+            continue  # a prompt
+        name, joined, value = arg.partition("=") if arg.startswith("--") else (arg, "", "")
+        takes = CLAUDE_OPTIONS.get(name)
+        words = [arg]
+        if not joined and takes is None:
+            if index < len(argv) and not argv[index].startswith("-"):
+                return None
+        elif not joined and takes == "1":
+            if index == len(argv):
+                return None
+            value = argv[index]
+            words.append(value)
+            index += 1
+        elif not joined and takes:
+            while index < len(argv) and not argv[index].startswith("-"):
+                words.append(argv[index])
+                index += 1
+                if takes == "?":
+                    break
+            if takes == "+" and len(words) == 1:
+                return None  # its values are missing (/proc drops an empty one)
+        if name in CLAUDE_ONE_SHOT_OPTIONS:
+            return None
+        if (
+            name in CLAUDE_SESSION_OPTIONS or name in CLAUDE_BYPASS_OPTIONS
+            or (name == "--permission-mode" and value == "bypassPermissions")
+        ):
+            continue
+        kept.extend(words)
+    return kept
+
+
+# A restore types the command before the pane's shell may be reading. Until
+# then the terminal keeps one line of at most 1024 (macOS) or 4096 (Linux)
+# bytes and drops the rest of a longer one.
+TYPED_LINE_MAX = 1000 if DARWIN else 4000
+# What a shell takes literally. (Not shlex's set: a word that starts with "="
+# is a command lookup in zsh.)
+PLAIN_WORD_RE = re.compile(r"[A-Za-z0-9_@%+:,./-][A-Za-z0-9_@%+=:,./-]*")
+
+
+def shell_word(word: str) -> str:
+    if PLAIN_WORD_RE.fullmatch(word):
+        return word
+    quoted = shlex.quote(word)
+    return quoted if quoted != word else f"'{word}'"
+
+
+def shell_line(words: Iterable[str]) -> str:
+    """The words as one shell command line, each read back as it is."""
+    return " ".join(shell_word(word) for word in words)
+
+
+def typeable(words: Iterable[str]) -> bool:
+    """Whether a restore can type these words into a pane's shell unchanged:
+    printable, decodable, and no longer than the terminal keeps."""
+    words = list(words)
+    return (
+        all(word.isprintable() and "\ufffd" not in word for word in words)
+        and len(shell_line(words).encode()) <= TYPED_LINE_MAX
+    )
+
+
 def codex_hooks_disabled(argv: list[str]) -> bool:
     for index, arg in enumerate(argv):
         if arg == "--":
@@ -319,24 +467,6 @@ def codex_hooks_disabled(argv: list[str]) -> bool:
         if arg == "--disable" and index + 1 < len(argv) and argv[index + 1] == "hooks":
             return True
     return False
-
-
-def safe_claude_flags(argv: list[str]) -> list[str]:
-    result: list[str] = []
-    value_flags = {"--model", "--effort", "--name", "-n"}
-    index = 1
-    while index < len(argv):
-        arg = argv[index]
-        if arg == "--":
-            break
-        if arg in value_flags:
-            value = argv[index + 1] if index + 1 < len(argv) else ""
-            if SAFE_OPTION_VALUE_RE.fullmatch(value):
-                result.extend((arg, value))
-            index += 2
-            continue
-        index += 1
-    return result
 
 
 def open_codex_ids(pid: int) -> tuple[list[str], list[tuple[Path, str]]] | None:
@@ -460,19 +590,118 @@ def metadata_is_root(payload: dict[str, object]) -> bool:
     )
 
 
-def claude_metadata_id(pid: int) -> str | None:
+def process_started(pid: int) -> float | None:
+    """When pid started, in seconds since the epoch; None: cannot tell."""
+    if DARWIN:
+        backend = darwin_backend()
+        info = darwin_query(backend.bsd_info, pid) if backend is not None else None
+        return None if info is None else info.start
+    stat = proc_stat(pid)
+    if stat is None:
+        return None
     try:
-        with (Path.home() / f".claude/sessions/{pid}.json").open(
-            "r", encoding="utf-8"
-        ) as stream:
-            raw = stream.read(SESSION_META_MAX_BYTES + 1)
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                return int(line.split()[1]) + stat[1] / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def parent_pid(pid: int) -> int | None:
+    if DARWIN:
+        backend = darwin_backend()
+        info = darwin_query(backend.bsd_info, pid) if backend is not None else None
+        return None if info is None else info.ppid
+    stat = proc_stat(pid)
+    return None if stat is None else stat[0]
+
+
+def process_environment(pid: int) -> dict[str, str] | None:
+    """The environment pid was started with; None: cannot tell."""
+    if DARWIN:
+        backend = darwin_backend()
+        # Empty: macOS may withhold it.
+        return (darwin_query(backend.environ, pid) if backend is not None else None) or None
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    pairs = (item.decode(errors="replace").partition("=") for item in raw.split(b"\0"))
+    return {key: value for key, joined, value in pairs if joined and key} or None
+
+
+def claude_config_dir(pid: int) -> Path | None:
+    """The directory the Claude process pid keeps its state in: the
+    CLAUDE_CONFIG_DIR it was started with, else ~/.claude. None when its
+    environment cannot be read."""
+    environment = process_environment(pid)
+    if environment is None:
+        return None
+    declared = environment.get("CLAUDE_CONFIG_DIR", "")
+    return Path(declared) if declared.startswith("/") else Path.home() / ".claude"
+
+
+def read_session_file(path: Path) -> dict[str, object] | None:
+    """Claude's sessions/<pid>.json. Claude rewrites it while it runs, so a
+    half-written one is read again."""
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.05)
+        try:
+            with path.open("r", encoding="utf-8") as stream:
+                raw = stream.read(SESSION_META_MAX_BYTES + 1)
+        except (OSError, UnicodeDecodeError):
+            return None
         if len(raw) > SESSION_META_MAX_BYTES:
             return None
-        data = json.loads(raw)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    value = data.get("sessionId")
-    return value if data.get("pid") == pid and isinstance(value, str) and UUID_RE.fullmatch(value) else None
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        return data if isinstance(data, dict) else None
+    return None
+
+
+def claude_session(pid: int) -> tuple[str, Path] | None:
+    """(conversation ID, configuration directory) from the session file of
+    the running Claude pid, or None.
+
+    The file follows the conversation: /clear and /resume inside the TUI
+    change it, but never argv. After a crash a file may outlive its process
+    and its pid may come back, so one written before pid started is not
+    pid's. When the environment cannot be read, every ~/.claude* directory
+    is asked and exactly one must answer.
+    """
+    directory = claude_config_dir(pid)
+    directories = [directory] if directory is not None else sorted(
+        path for path in Path.home().glob(".claude*") if path.is_dir()
+    )
+    started = process_started(pid)
+    found: list[tuple[str, Path]] = []
+    for candidate in directories:
+        data = read_session_file(candidate / f"sessions/{pid}.json")
+        if data is None or data.get("pid") != pid:
+            continue
+        since = data.get("startedAt")  # milliseconds
+        if (
+            started is not None and isinstance(since, (int, float))
+            and since / 1000 < started - 5
+        ):
+            continue
+        value = data.get("sessionId")
+        if isinstance(value, str) and UUID_RE.fullmatch(value):
+            found.append((value, candidate))
+    return found[0] if len(found) == 1 else None
+
+
+def claude_metadata_id(pid: int) -> str | None:
+    session = claude_session(pid)
+    return None if session is None else session[0]
+
+
+def claude_transcript_exists(directory: Path, conversation_id: str) -> bool:
+    return any(directory.glob(f"projects/*/{conversation_id}.jsonl"))
 
 
 # Directories of versioned installs: a launcher found there stops working at
@@ -482,6 +711,9 @@ VERSIONED_INSTALL_PARTS = ("/versions/", "/Cellar/", "/Caskroom/")
 # Homebrew's bin directories (Apple silicon, Intel): a tmux server that
 # launchd started may not have them on PATH.
 DARWIN_CLAUDE_LAUNCHERS = ("/opt/homebrew/bin/claude", "/usr/local/bin/claude")
+# Sets another profile's CLAUDE_CONFIG_DIR for a resumed Claude, as
+# resurrect.conf's @resurrect-processes spells it.
+ENV_PROGRAM = "/usr/bin/env"
 # resurrect.conf's @resurrect-processes pattern "/[^[:space:]]*/claude", as a
 # whole path. \S also excludes every other Unicode space, so nothing it
 # accepts can hold a character [[:space:]] matches in any locale.
@@ -553,6 +785,63 @@ def launcher_path(pid: int) -> str | None:
     return darwin_query(backend.exec_path, pid) if backend is not None else None
 
 
+def outermost(candidates: list[tuple], root: int) -> list[tuple]:
+    """The candidates that no other candidate started: the program the pane
+    shows, not a claude or codex that one runs as a tool."""
+    pids = {candidate[0] for candidate in candidates}
+    result = []
+    for candidate in candidates:
+        seen = {candidate[0]}
+        pid = None if candidate[0] == root else parent_pid(candidate[0])
+        while pid not in (None, 0, 1, root) and pid not in pids and pid not in seen:
+            seen.add(pid)
+            pid = parent_pid(pid)
+        if pid not in pids:
+            result.append(candidate)
+    return result
+
+
+def claude_resume_command(candidates: list[tuple]) -> list[str]:
+    """The command that takes up the conversation of these Claude processes
+    again; [] when it cannot be proven or typed."""
+    sessions: dict[str, tuple[int, list[str], Path | None]] = {}
+    for pid, _, argv, _ in candidates:
+        session = claude_session(pid)
+        if session is not None:
+            conversation_id, directory = session
+            if not claude_transcript_exists(directory, conversation_id):
+                return []  # nothing said yet: there is nothing to resume
+        else:
+            # Before the conversation opens (the folder trust question) argv
+            # is all there is.
+            conversation_id, directory = claude_resume_id(argv), claude_config_dir(pid)
+            if conversation_id is None:
+                return []
+        sessions.setdefault(conversation_id, (pid, argv, directory))
+    if len(sessions) != 1:
+        return []
+    ((conversation_id, (pid, argv, directory)),) = sessions.items()
+    flags = claude_flags(argv)
+    launcher = claude_executable(launcher_path(pid))
+    if flags is None or launcher is None:
+        return []
+    command = [launcher, *flags, "--resume", conversation_id]
+    if directory is not None and directory != Path.home() / ".claude":
+        # Another profile: only there does the conversation exist.
+        if re.search(r"\s", str(directory)):
+            return []  # resurrect.conf's pattern would not match it
+        command = [ENV_PROGRAM, f"CLAUDE_CONFIG_DIR={directory}", *command]
+    if not typeable(command):
+        print(
+            f"resurrect AI hook: the command of Claude conversation {conversation_id} "
+            "cannot be typed back (too long, or a control character in it); "
+            "its pane is saved without it",
+            file=sys.stderr,
+        )
+        return []
+    return command
+
+
 def ai_resume_command(pane_pid: int) -> list[str] | None:
     candidates = [
         (pid, start, argv, program_kind(argv))
@@ -561,31 +850,17 @@ def ai_resume_command(pane_pid: int) -> list[str] | None:
     ]
     if not candidates:
         return None
-    kinds = {kind for _, _, _, kind in candidates}
+    shown = outermost(candidates, pane_pid)
+    kinds = {kind for _, _, _, kind in shown}
     if len(kinds) != 1:
         return []
     kind = next(iter(kinds))
-    candidates.sort(key=lambda item: (item[1], item[0]))
-
     if kind == "claude":
-        observed = {
-            value
-            for pid, _, argv, _ in candidates
-            for value in (claude_resume_id(argv), claude_metadata_id(pid))
-            if value is not None
-        }
-        if len(observed) != 1:
-            return []
-        conversation_id = next(iter(observed))
-        pid, argv = next(
-            (pid, argv) for pid, _, argv, _ in candidates
-            if claude_resume_id(argv) == conversation_id
-            or claude_metadata_id(pid) == conversation_id
-        )
-        launcher = claude_executable(launcher_path(pid))
-        if launcher is None:
-            return []
-        return [launcher, *safe_claude_flags(argv), "--resume", conversation_id]
+        return claude_resume_command(shown)
+    # Codex's launcher and the program it starts both count: either may hold
+    # the thread's files open.
+    candidates = [candidate for candidate in candidates if candidate[3] == kind]
+    candidates.sort(key=lambda item: (item[1], item[0]))
 
     explicit = {
         value
@@ -676,10 +951,10 @@ def requoted_command(saved: str, children: Iterable[list[str]]) -> str:
     """Shell-quoted form of the saved pane command, or "" when unproven.
 
     resurrect's "ps" strategy stores argv joined by spaces with no quoting,
-    and a restore types that text into the pane's shell.  Rebuild it with
-    shlex.join from the live argv it came from; when no live child matches
-    the saved text exactly, or an argument cannot be typed back safely
-    (control characters, undecodable bytes), keep nothing.
+    and a restore types that text into the pane's shell.  Rebuild it quoted
+    (shell_line) from the live argv it came from; when no live child matches
+    the saved text exactly, or it cannot be typed back safely (control
+    characters, undecodable bytes, too long), keep nothing.
     """
     if not saved:
         return ""
@@ -690,12 +965,7 @@ def requoted_command(saved: str, children: Iterable[list[str]]) -> str:
     if len(matches) != 1:
         return ""
     argv = list(next(iter(matches)))
-    if any(
-        not arg.isprintable() or "\ufffd" in arg
-        for arg in argv
-    ):
-        return ""
-    return shlex.join(argv)
+    return shell_line(argv) if typeable(argv) else ""
 
 
 def live_pane_table() -> dict[tuple[str, str, str], dict[str, object]]:
@@ -800,7 +1070,7 @@ def enrich_state(
             fields = rebuilt_row(fields, details[key], commands(panes[key]))
         command = identity(panes[key])
         if command is not None:
-            fields[10] = ":" + (shlex.join(command) if command else "")
+            fields[10] = ":" + (shell_line(command) if command else "")
         elif program_name(fields[9]) in {"codex", "claude"} or saved_command_is_ai(fields[10]):
             fields[10] = ":"
         else:
@@ -821,14 +1091,136 @@ def saved_command_is_ai(full_command: str) -> bool:
     ))
 
 
-def ai_session_ids(lines: Iterable[str]) -> set[str]:
-    """Conversation IDs of the Codex/Claude resume commands in a snapshot."""
-    found: set[str] = set()
+def resume_command(command: str) -> tuple[str, str] | None:
+    """(kind, conversation ID) when `command` is exactly what this hook
+    writes for a proven Codex/Claude session, quoting included, else None."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if shell_line(words) != command:
+        return None  # a shell would read something else in it
+    if words[:2] == ["codex", "resume"]:
+        if (len(words) > 2 and UUID_RE.fullmatch(words[2])
+                and words[3:] in ([], ["--disable", "hooks"])):
+            return "codex", words[2].lower()
+        return None
+    if words[:1] == [ENV_PROGRAM]:
+        if len(words) < 2 or not words[1].startswith("CLAUDE_CONFIG_DIR=/"):
+            return None
+        words = words[2:]
+    if len(words) < 3 or not (words[0].startswith("/") and Path(words[0]).name == "claude"):
+        return None
+    if words[-2] != "--resume" or not UUID_RE.fullmatch(words[-1]):
+        return None
+    if claude_flags(words[:-2]) != words[1:-2]:
+        return None
+    return "claude", words[-1].lower()
+
+
+def resumed_claude(command: str) -> tuple[str, Path]:
+    """(launcher, configuration directory) of a Claude resume command."""
+    words = shlex.split(command)
+    if words[0] != ENV_PROGRAM:
+        return words[0], Path.home() / ".claude"
+    return words[2], Path(words[1].partition("=")[2])
+
+
+def resume_rows(
+    lines: Iterable[str],
+) -> list[tuple[tuple[str, str, str], tuple[str, str]]]:
+    """((session, window index, pane index), (command field, conversation
+    ID)) of every pane row that holds a Codex/Claude resume command."""
+    rows = []
     for line in lines:
         fields = line.rstrip("\n").split("\t")
-        if len(fields) == 11 and fields[0] == "pane" and saved_command_is_ai(fields[10]):
-            found.update(value.lower() for value in UUID_RE.findall(fields[10]))
-    return found
+        if len(fields) != 11 or fields[0] != "pane":
+            continue
+        parsed = resume_command(fields[10].removeprefix(":"))
+        if parsed is not None:
+            rows.append(((fields[1], fields[2], fields[5]), (fields[10], parsed[1])))
+    return rows
+
+
+def ai_session_ids(lines: Iterable[str]) -> set[str]:
+    """Conversation IDs of the Codex/Claude resume commands in a snapshot."""
+    return {conversation_id for _, (_, conversation_id) in resume_rows(lines)}
+
+
+def previous_snapshot() -> bytes | None:
+    """The snapshot "last" points at now, as resurrect-save named it."""
+    value = os.environ.get("TMUX_RESURRECT_PREVIOUS")
+    if not value:
+        return None
+    try:
+        return Path(value).read_bytes()
+    except OSError:
+        return None
+
+
+def snapshot_lines(content: bytes) -> list[str]:
+    return content.decode("utf-8", errors="replace").split("\n")
+
+
+def pending_conversations() -> set[str]:
+    """What PENDING_OPTION of this tmux server names."""
+    try:
+        completed = subprocess.run(
+            ["tmux", "show-option", "-gqv", PENDING_OPTION], text=True, timeout=15,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {value.lower() for value in UUID_RE.findall(completed.stdout)}
+
+
+def set_pending(conversations: Iterable[str]) -> None:
+    try:
+        subprocess.run(
+            ["tmux", "set-option", "-gq", PENDING_OPTION, " ".join(sorted(conversations))],
+            timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def carry_over(
+    enriched: list[str], previous: bytes | None, pending: set[str]
+) -> tuple[list[str], set[str]]:
+    """The rows with the restored conversations that have not come up yet,
+    and which those are.
+
+    A restore only types the resume commands. The programs can take minutes
+    to appear (every login item competes after a boot) or fail (no network
+    yet), and a save in between finds an idle shell. Replacing "last" with
+    that would lose the conversations for good if the machine went down
+    again. So until a save has seen a restored conversation running once, its
+    pane keeps the command it was restored with, unless the pane shows
+    something else by now. One that did run and then ended was ended by the
+    user, and is dropped as usual.
+    """
+    waiting = pending - ai_session_ids(enriched)
+    if not waiting or previous is None:
+        return enriched, set()
+    commands = {
+        key: value for key, value in resume_rows(snapshot_lines(previous))
+        if value[1] in waiting
+    }
+    result: list[str] = []
+    kept: set[str] = set()
+    for line in enriched:
+        ending = "\n" if line.endswith("\n") else ""
+        fields = line.removesuffix("\n").split("\t")
+        if len(fields) == 11 and fields[0] == "pane" and fields[10] == ":":
+            command, conversation_id = commands.get(
+                (fields[1], fields[2], fields[5]), (None, None)
+            )
+            if command is not None:
+                fields[10] = command
+                kept.add(conversation_id)
+                line = "\t".join(fields) + ending
+        result.append(line)
+    return result, kept
 
 
 def teardown_in_progress() -> bool:
@@ -851,7 +1243,9 @@ def teardown_in_progress() -> bool:
     return completed.stdout.strip() in {"panes", "stopping"}
 
 
-def keep_previous(enriched: Iterable[str]) -> tuple[bytes, list[str]] | None:
+def keep_previous(
+    enriched: Iterable[str], previous: bytes | None
+) -> tuple[bytes, list[str]] | None:
     """The previous snapshot's bytes when it must stay "last", else None.
 
     At shutdown systemd stops Codex and Claude before (or while) the stop
@@ -859,17 +1253,9 @@ def keep_previous(enriched: Iterable[str]) -> tuple[bytes, list[str]] | None:
     were.  It may not replace the snapshot that still names them.  Outside a
     teardown a missing session was ended by the user and is dropped as usual.
     """
-    previous_value = os.environ.get("TMUX_RESURRECT_PREVIOUS")
-    if not previous_value:
+    if previous is None:
         return None
-    try:
-        previous = Path(previous_value).read_bytes()
-    except OSError:
-        return None
-    lost = sorted(
-        ai_session_ids(previous.decode("utf-8", errors="replace").splitlines())
-        - ai_session_ids(enriched)
-    )
+    lost = sorted(ai_session_ids(snapshot_lines(previous)) - ai_session_ids(enriched))
     if not lost:
         return None
     if not os.environ.get("TMUX_RESURRECT_KEEP_AI") and not teardown_in_progress():
@@ -924,16 +1310,26 @@ def run(state_path: Path) -> None:
     enriched = enrich_state(
         lines, {key: int(pane["pid"]) for key, pane in table.items()}, details=table,
     )
-    kept = keep_previous(enriched)
+    previous = previous_snapshot()
+    pending = pending_conversations()
+    enriched, waiting = carry_over(enriched, previous, pending)
+    kept = keep_previous(enriched, previous)
     if kept is not None:
         # Byte for byte the snapshot "last" already points at: upstream then
         # finds nothing changed, deletes this file and leaves "last" alone.
-        previous, lost = kept
-        atomic_write(state_path, previous)
+        content, lost = kept
+        atomic_write(state_path, content)
         atomic_write(marker, f"{KEPT_PREVIOUS} {' '.join(lost)}\n")
         return
     atomic_write(state_path, "".join(enriched))
     atomic_write(marker, state_path.name + "\n")
+    if waiting != pending:
+        set_pending(waiting)
+
+
+def note_restored(state_path: Path) -> None:
+    """After a restore of this snapshot: its conversations are waited for."""
+    set_pending(ai_session_ids(snapshot_lines(state_path.read_bytes())))
 
 
 # --self-test starts a child with these arguments (an empty one, one with a
@@ -1018,11 +1414,15 @@ def self_test() -> int:
 def main(argv: list[str]) -> int:
     if argv[1:] == ["--self-test"]:
         return self_test()
-    if len(argv) != 2:
-        print(f"usage: {argv[0]} STATE_FILE", file=sys.stderr)
+    restored = argv[1:2] == ["--restored"] and len(argv) == 3
+    if not restored and len(argv) != 2:
+        print(f"usage: {argv[0]} [--restored] STATE_FILE", file=sys.stderr)
         return 2
     try:
-        run(Path(argv[1]))
+        if restored:
+            note_restored(Path(argv[2]))
+        else:
+            run(Path(argv[1]))
     except Exception as error:
         print(f"resurrect AI enrichment failed: {error}", file=sys.stderr)
         return 1

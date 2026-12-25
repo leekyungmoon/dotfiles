@@ -1098,7 +1098,7 @@
     },
     {
       "file": "tmux/resurrect-save",
-      "line": "# data. Unlike upstream's helpers.sh, never fall back to ~/.tmux/resurrect:",
+      "line": "# never fall back to ~/.tmux/resurrect: ~/.tmux links into the dotfiles",
       "kind": "legacy-mutable-root",
       "classification": "comment",
       "purpose": "explains why snapshots never fall back into the checkout through the ~/.tmux link",

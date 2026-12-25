@@ -34,7 +34,6 @@ import math
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -51,7 +50,6 @@ SHELLS = {"zsh", "bash", "fish", "sh", "dash", "ksh"}
 # Codex/Claude sessions of the snapshot before it, and at least this share.
 MIN_LOST = 2
 MIN_LOST_SHARE = 0.75
-CLAUDE_VALUE_FLAGS = {"--model", "--effort", "--name", "-n"}
 PANE_FORMAT = "\t".join((
     "#{session_name}", "#{window_index}", "#{pane_index}", "#{pane_id}",
     "#{pane_pid}", "#{pane_current_command}", "#{pane_in_mode}", "#{pane_dead}",
@@ -74,29 +72,9 @@ def load_hook():
 HOOK = load_hook()
 
 
-def resume_command(command: str) -> tuple[str, str] | None:
-    """(kind, conversation ID) when `command` is exactly what the save hook
-    writes for a proven session; anything else is never typed anywhere."""
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        return None
-    if len(words) < 3:
-        return None
-    if words[0] == "codex":
-        if (words[1] == "resume" and HOOK.UUID_RE.fullmatch(words[2])
-                and words[3:] in ([], ["--disable", "hooks"])):
-            return "codex", words[2].lower()
-        return None
-    if not (words[0].startswith("/") and Path(words[0]).name == "claude"):
-        return None
-    flags = words[1:-2]
-    if words[-2] != "--resume" or not HOOK.UUID_RE.fullmatch(words[-1]) or len(flags) % 2:
-        return None
-    for flag, value in zip(flags[::2], flags[1::2]):
-        if flag not in CLAUDE_VALUE_FLAGS or not HOOK.SAFE_OPTION_VALUE_RE.fullmatch(value):
-            return None
-    return "claude", words[-1].lower()
+# (kind, conversation ID) when a command is exactly what the save hook writes
+# for a proven session; anything else is never typed anywhere.
+resume_command = HOOK.resume_command
 
 
 def tmux(*args: str, check: bool = True) -> str:
@@ -222,7 +200,8 @@ def started_in(row: dict[str, str], directory: str) -> bool:
     """
     if row["kind"] == "claude":
         name = re.sub(r"[^A-Za-z0-9]", "-", directory)
-        return (Path.home() / ".claude/projects" / name / f"{row['id']}.jsonl").is_file()
+        _, profile = HOOK.resumed_claude(row["command"])
+        return (profile / "projects" / name / f"{row['id']}.jsonl").is_file()
     payload = HOOK.session_metadata(row["id"], [])
     return isinstance(payload, dict) and payload.get("cwd") == directory
 
@@ -230,6 +209,8 @@ def started_in(row: dict[str, str], directory: str) -> bool:
 # --- the live server ---------------------------------------------------------
 
 def process_table() -> dict[int, dict]:
+    if HOOK.DARWIN:
+        return darwin_process_table()
     table: dict[int, dict] = {}
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
@@ -246,6 +227,23 @@ def process_table() -> dict[int, dict]:
             "ppid": int(fields[1]), "pgrp": int(fields[2]), "tpgid": int(fields[5]),
             "argv": [item.decode(errors="replace") for item in raw.split(b"\0") if item],
         }
+    return table
+
+
+def darwin_process_table() -> dict[int, dict]:
+    """The same from libproc (installer/darwin_proc.py); empty, so that no
+    pane is typed into, when it cannot be read."""
+    backend = HOOK.darwin_backend()
+    if backend is None:
+        return {}
+    table: dict[int, dict] = {}
+    for pid in HOOK.darwin_query(backend.all_pids) or []:
+        info = HOOK.darwin_query(backend.bsd_info, pid)
+        if info is not None:  # None: another user's, or gone
+            table[pid] = {
+                "comm": info.comm, "ppid": info.ppid, "pgrp": info.pgid,
+                "tpgid": info.tpgid, "argv": HOOK.darwin_query(backend.argv, pid) or [],
+            }
     return table
 
 
@@ -272,14 +270,15 @@ def running_ids(table: dict[int, dict], panes) -> dict[str, str]:
     running: dict[str, str] = {}
     for pid, process in table.items():
         argv = process["argv"]
-        if not argv or Path(argv[0]).name not in ("codex", "claude"):
+        if HOOK.program_kind(argv) is None:
             continue
         found = {arg.lower() for arg in argv[1:] if HOOK.UUID_RE.fullmatch(arg)}
         meta = HOOK.claude_metadata_id(pid)
         if meta:
             found.add(meta.lower())
         if "app-server" not in argv:
-            locks, rollouts = HOOK.open_codex_ids(pid)
+            # None: macOS cannot tell what pid holds open.
+            locks, rollouts = HOOK.open_codex_ids(pid) or ([], [])
             found.update(value.lower() for value in locks)
             found.update(value.lower() for _, value in rollouts)
         ancestor = pid
@@ -292,14 +291,25 @@ def running_ids(table: dict[int, dict], panes) -> dict[str, str]:
     return running
 
 
-def transcript_exists(kind: str, conversation_id: str) -> bool:
-    home = Path.home()
-    if kind == "claude":
-        return any((home / ".claude/projects").glob(f"*/{conversation_id}.jsonl"))
-    return any((home / ".codex/sessions").glob(f"*/*/*/*{conversation_id}.jsonl"))
+def transcript_exists(row: dict[str, str]) -> bool:
+    if row["kind"] == "claude":
+        _, profile = HOOK.resumed_claude(row["command"])
+        return HOOK.claude_transcript_exists(profile, row["id"])
+    return any((Path.home() / ".codex/sessions").glob(f"*/*/*/*{row['id']}.jsonl"))
 
 
 def available_gb() -> float:
+    if HOOK.DARWIN:
+        # The share of memory the kernel can hand out without swapping, by
+        # its own account (what `memory_pressure -Q` prints).
+        done = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.memorystatus_level", "hw.memsize"],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        )
+        numbers = done.stdout.split()
+        if len(numbers) != 2 or not all(number.isdigit() for number in numbers):
+            return 0.0
+        return int(numbers[0]) / 100 * int(numbers[1]) / 1073741824
     for line in Path("/proc/meminfo").read_text().splitlines():
         if line.startswith("MemAvailable:"):
             return int(line.split()[1]) / 1048576
@@ -338,10 +348,10 @@ def refusal(row, panes, table, running, prompt_re) -> str | None:
     typed = prompt_text(pane)
     if not prompt_re.fullmatch(typed):
         return f"text typed at the prompt: {typed[:30]}"
-    if not transcript_exists(row["kind"], row["id"]):
+    if not transcript_exists(row):
         return "no transcript of the conversation"
     if row["kind"] == "claude":
-        launcher = shlex.split(row["command"])[0]
+        launcher, _ = HOOK.resumed_claude(row["command"])
         if not os.access(launcher, os.X_OK):
             return f"no launcher at {launcher}"
     elif shutil.which("codex") is None:
@@ -353,7 +363,7 @@ def pane_runs(pane_pid: int, conversation_id: str) -> bool:
     table = process_table()
     for pid, process in table.items():
         argv = process["argv"]
-        if (argv and Path(argv[0]).name in ("codex", "claude")
+        if (HOOK.program_kind(argv) is not None
                 and conversation_id in (arg.lower() for arg in argv)):
             ancestor = pid
             while ancestor not in (0, 1, pane_pid) and ancestor in table:
@@ -411,7 +421,7 @@ def main() -> int:
                         help="evidence snapshot instead (repeatable; a bare name "
                              "is looked up in the tmux-resurrect directory)")
     parser.add_argument("--min-available-gb", type=float, default=3.0,
-                        help="start nothing below this MemAvailable (default 3)")
+                        help="start nothing below this much available memory (default 3)")
     parser.add_argument("--prompt-regex", default=r"\W*",
                         help="what an empty prompt line may look like (default: no word)")
     parser.add_argument("--wait", type=float, default=40.0,
@@ -469,7 +479,7 @@ def main() -> int:
             continue
         free = available_gb()
         if free < args.min_available_gb:
-            stopped = f"stopped: MemAvailable {free:.1f} GB < {args.min_available_gb:g} GB"
+            stopped = f"stopped: {free:.1f} GB available < {args.min_available_gb:g} GB"
             row["result"] = f"skipped ({stopped})"
             continue
         pane = panes[(row["session"], row["window"], row["pane"])]
@@ -484,7 +494,7 @@ def main() -> int:
         print_table(rows)
     up = sum(row["result"].startswith(("running", "started")) for row in rows)
     print(f"\n{len(rows)} sessions: {up} running, {len(rows) - up} not "
-          f"(MemAvailable {available_gb():.1f} GB)")
+          f"({available_gb():.1f} GB of memory available)")
     if shutdown_snapshot:
         print("RESULT: FAIL - the restored snapshot was taken during a shutdown")
     elif up != len(rows):

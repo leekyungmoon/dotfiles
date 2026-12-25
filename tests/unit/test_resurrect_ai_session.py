@@ -91,17 +91,85 @@ class ParserTests(unittest.TestCase):
             "claude", "--", "--resume", ID_A,
         ]))
 
-    def test_claude_flags_are_narrow_and_safe(self):
+        # A fork is another conversation than the one it names.
+        self.assertIsNone(MODULE.claude_resume_id([
+            "claude", "--resume", ID_A, "--fork-session",
+        ]))
+
+    def test_claude_flags_keep_what_limits_the_session(self):
+        limits = [
+            "--model", "opus[1m]", "--effort", "max", "--permission-mode", "auto",
+            "--strict-mcp-config", "--no-chrome", "--setting-sources", "user",
+            "--disallowedTools", "Bash(git push:*)", "Bash(sudo:*)", "Read(~/.ssh/**)",
+        ]
+        self.assertEqual(MODULE.claude_flags(["claude", *limits, "--resume", ID_A]), limits)
+        self.assertEqual(MODULE.claude_flags(["claude", "-r", ID_A, *limits]), limits)
+        for kept in (["--tools", ""], ["--tools=Read"], ["--name", "two words"],
+                     ["--restricted", "--safe-mode"], ["--debug", "api", "--verbose"],
+                     ["--settings", '{"permissions": {"deny": ["Bash"]}}']):
+            with self.subTest(kept):
+                self.assertEqual(MODULE.claude_flags(["claude", *kept]), kept)
+
+    def test_claude_flags_leave_out_session_prompt_and_bypass(self):
+        self.assertEqual(MODULE.claude_flags([
+            "claude", "--continue", "--session-id", ID_B, "--fork-session",
+            "--worktree", "tree", "--tmux", "--from-pr", "12", "--model", "opus",
+            "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
+            "--permission-mode", "bypassPermissions", "--resume", "fix the bug",
+        ]), ["--model", "opus"])
         self.assertEqual(
-            MODULE.safe_claude_flags([
-                "claude", "--model", "opus[1m]", "--effort", "max",
-                "--permission-mode", "bypassPermissions", "--name", "task-1",
-            ]),
-            ["--model", "opus[1m]", "--effort", "max", "--name", "task-1"],
-        )
-        self.assertEqual(
-            MODULE.safe_claude_flags(["claude", "--name", "bad name"]), []
-        )
+            MODULE.claude_flags(["claude", "--permission-mode=bypassPermissions"]), [])
+        # A prompt is never sent again, wherever it stands.
+        self.assertEqual(MODULE.claude_flags(["claude", "/goal ship it", "--verbose"]),
+                         ["--verbose"])
+        self.assertEqual(MODULE.claude_flags(["claude", "--verbose", "--", "--model", "x"]),
+                         ["--verbose"])
+
+    def test_unknown_claude_option_is_kept_or_nothing_is_resumed(self):
+        self.assertEqual(MODULE.claude_flags(["claude", "--new-limit", "--model", "opus"]),
+                         ["--new-limit", "--model", "opus"])
+        self.assertEqual(MODULE.claude_flags(["claude", "--new-limit=a b"]),
+                         ["--new-limit=a b"])
+        # Its value, or a prompt? Leaving either out could widen the session.
+        self.assertIsNone(MODULE.claude_flags(["claude", "--new-limit", "word"]))
+        for argv in (["--model"], ["--disallowedTools"], ["--disallowedTools", "--verbose"]):
+            with self.subTest(argv):
+                self.assertIsNone(MODULE.claude_flags(["claude", *argv]))
+
+    def test_one_shot_claude_is_no_session(self):
+        for flag in ("-p", "--print", "--bg", "--no-session-persistence", "--version"):
+            with self.subTest(flag):
+                self.assertIsNone(MODULE.claude_flags(["claude", flag, "--model", "x"]))
+
+    def test_every_option_table_entry_is_known(self):
+        for group in (MODULE.CLAUDE_SESSION_OPTIONS, MODULE.CLAUDE_BYPASS_OPTIONS,
+                      MODULE.CLAUDE_ONE_SHOT_OPTIONS):
+            self.assertLessEqual(group, set(MODULE.CLAUDE_OPTIONS))
+        self.assertLessEqual(set(MODULE.CLAUDE_OPTIONS.values()), {"", "1", "?", "+"})
+
+    WORDS = ["Bash(git push:*)", "Read(~/.claude*/**)", "=ls", "a;b", "it's", "$HOME",
+             "!x", "", "\ud55c\uae00 \uc774\ub984", "~", "*", "{a,b}", "a=b", "#c", "x\\y", "-", "%1"]
+
+    def test_shell_line_reads_back_in_real_shells(self):
+        line = MODULE.shell_line(self.WORDS)
+        self.assertEqual(MODULE.shlex.split(line), self.WORDS)
+        for name in ("zsh", "bash", "sh"):
+            shell = shutil.which(name)
+            if shell is None:
+                continue
+            with self.subTest(name):
+                done = subprocess.run(
+                    [shell, "-c", f"printf '%s\\0' {line}"], capture_output=True, timeout=30,
+                    env={"HOME": "/", "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+                )
+                self.assertEqual(done.stdout.decode().split("\0")[:-1], self.WORDS, done.stderr)
+
+    def test_typeable(self):
+        self.assertTrue(MODULE.typeable(["claude", "x" * 900]))
+        self.assertFalse(MODULE.typeable(["claude", "x" * MODULE.TYPED_LINE_MAX]))
+        for word in ("a\nb", "a\x1bb", "a\tb", "bad \ufffd", "bad \udc80"):
+            with self.subTest(ascii(word)):
+                self.assertFalse(MODULE.typeable(["claude", word]))
 
 
 class IdentityTests(unittest.TestCase):
@@ -118,7 +186,8 @@ class IdentityTests(unittest.TestCase):
     def test_claude_command_uses_canonical_binary_and_unique_id(self):
         processes = [(20, 2, ["/tmp/claude", "--model", "opus", "-r", ID_A])]
         with mock.patch.object(MODULE, "process_tree", return_value=processes), \
-             mock.patch.object(MODULE, "claude_metadata_id", return_value=None), \
+             mock.patch.object(MODULE, "claude_session", return_value=None), \
+             mock.patch.object(MODULE, "claude_config_dir", return_value=None), \
              mock.patch.object(MODULE.shutil, "which", return_value=None):
             command = MODULE.ai_resume_command(10)
         self.assertEqual(command, [
@@ -129,7 +198,8 @@ class IdentityTests(unittest.TestCase):
     def test_claude_launcher_is_resolved_on_path_at_save_time(self):
         processes = [(20, 2, ["claude", "--resume", ID_A])]
         with mock.patch.object(MODULE, "process_tree", return_value=processes), \
-             mock.patch.object(MODULE, "claude_metadata_id", return_value=None), \
+             mock.patch.object(MODULE, "claude_session", return_value=None), \
+             mock.patch.object(MODULE, "claude_config_dir", return_value=None), \
              mock.patch.object(
                  MODULE.shutil, "which", return_value="/opt/ai/bin/claude"
              ):
@@ -149,7 +219,8 @@ class IdentityTests(unittest.TestCase):
             (21, 3, ["claude", "--resume", ID_B]),
         ]
         with mock.patch.object(MODULE, "process_tree", return_value=processes), \
-             mock.patch.object(MODULE, "claude_metadata_id", return_value=None):
+             mock.patch.object(MODULE, "claude_config_dir", return_value=None), \
+             mock.patch.object(MODULE, "claude_session", return_value=None):
             self.assertEqual(MODULE.ai_resume_command(10), [])
 
     def codex_command(self, argv, locks, roots):
@@ -223,6 +294,198 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(
                 MODULE.ai_resume_command(10), ["codex", "resume", ID_A]
             )
+
+
+class ClaudeSessionTests(unittest.TestCase):
+    """Which conversation a running Claude shows, and in which profile."""
+
+    STARTED = 1_800_000_000.0
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name) / "home"
+        self.default = self.home / ".claude"
+        self.other = self.home / ".claude-work"
+        for profile in (self.default, self.other):
+            (profile / "sessions").mkdir(parents=True)
+            (profile / "projects/-srv-x").mkdir(parents=True)
+        self.environment = {"PATH": "/usr/bin"}
+        self.tree = [(20, 2, ["claude"])]
+        self.parents = {20: 10}
+        for target, name, value in (
+            (MODULE, "process_environment", lambda pid: self.environment),
+            (MODULE, "process_started", lambda pid: self.STARTED),
+            (MODULE, "process_tree", lambda pid: self.tree),
+            (MODULE, "parent_pid", self.parents.get),
+            (MODULE, "claude_executable", lambda path=None: "/opt/ai/bin/claude"),
+            (MODULE, "launcher_path", lambda pid: None),
+            (MODULE.time, "sleep", lambda seconds: None),
+        ):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def session(self, profile, conversation, pid=20, transcript=True, **changes):
+        data = {"pid": pid, "sessionId": conversation,
+                "startedAt": int((self.STARTED + 1) * 1000), **changes}
+        (profile / f"sessions/{pid}.json").write_text(json.dumps(data))
+        if transcript:
+            (profile / f"projects/-srv-x/{conversation}.jsonl").write_text("{}\n")
+
+    def test_default_profile(self):
+        self.session(self.default, ID_A)
+        self.assertEqual(MODULE.claude_session(20), (ID_A, self.default))
+        self.assertEqual(MODULE.claude_metadata_id(20), ID_A)
+        self.assertEqual(MODULE.ai_resume_command(10),
+                         ["/opt/ai/bin/claude", "--resume", ID_A])
+
+    def test_profile_named_by_the_environment_goes_into_the_command(self):
+        # `claude --resume` picked from the list: argv names no conversation.
+        self.environment["CLAUDE_CONFIG_DIR"] = str(self.other)
+        self.tree = [(20, 2, ["claude", "--model", "opus", "--resume"])]
+        self.session(self.other, ID_A)
+        self.session(self.default, ID_B)  # not this process's profile
+        command = MODULE.ai_resume_command(10)
+        self.assertEqual(command, [
+            "/usr/bin/env", f"CLAUDE_CONFIG_DIR={self.other}",
+            "/opt/ai/bin/claude", "--model", "opus", "--resume", ID_A,
+        ])
+        line = MODULE.shell_line(command)
+        self.assertEqual(MODULE.resume_command(line), ("claude", ID_A))
+        self.assertEqual(MODULE.resumed_claude(line), ("/opt/ai/bin/claude", self.other))
+        # resurrect.conf restores it (its patterns are bash regexes).
+        self.assertTrue(restored_by_the_config(line), line)
+
+    def test_unreadable_environment_needs_one_answer(self):
+        self.environment = None
+        self.session(self.other, ID_A)
+        self.assertEqual(MODULE.claude_session(20), (ID_A, self.other))
+        self.session(self.default, ID_B)
+        self.assertIsNone(MODULE.claude_session(20))
+
+    def test_live_conversation_wins_over_argv(self):
+        # /clear or /resume inside the TUI leaves argv at the old ID.
+        self.tree = [(20, 2, ["claude", "--resume", ID_A])]
+        self.session(self.default, ID_B)
+        self.assertEqual(MODULE.ai_resume_command(10)[-1], ID_B)
+
+    def test_argv_names_it_until_the_conversation_opens(self):
+        # The folder trust question comes before the session file.
+        self.tree = [(20, 2, ["claude", "--resume", ID_A])]
+        self.assertEqual(MODULE.ai_resume_command(10)[-1], ID_A)
+        self.tree = [(20, 2, ["claude", "--resume"])]
+        self.assertEqual(MODULE.ai_resume_command(10), [])
+
+    def test_file_left_by_an_earlier_process_does_not_count(self):
+        # After a crash the pid may be another Claude's.
+        self.session(self.default, ID_A, startedAt=int((self.STARTED - 3600) * 1000))
+        self.assertIsNone(MODULE.claude_session(20))
+        self.session(self.default, ID_A, startedAt=int((self.STARTED - 2) * 1000))
+        self.assertEqual(MODULE.claude_session(20), (ID_A, self.default))
+        (self.default / "sessions/20.json").write_text(json.dumps(
+            {"pid": 21, "sessionId": ID_A}))
+        self.assertIsNone(MODULE.claude_session(20))
+        # Older versions write no start time: the pid has to do.
+        (self.default / "sessions/20.json").write_text(json.dumps(
+            {"pid": 20, "sessionId": ID_A}))
+        self.assertEqual(MODULE.claude_session(20), (ID_A, self.default))
+
+    def test_half_written_file_is_read_again(self):
+        self.session(self.default, ID_A)
+        path = self.default / "sessions/20.json"
+        whole = path.read_text()
+        path.write_text(whole[:20])
+        waits = []
+
+        def finish(seconds):
+            waits.append(seconds)
+            path.write_text(whole)
+
+        with mock.patch.object(MODULE.time, "sleep", finish):
+            self.assertEqual(MODULE.claude_metadata_id(20), ID_A)
+        self.assertEqual(len(waits), 1)
+        path.write_text(whole[:20])
+        self.assertIsNone(MODULE.claude_metadata_id(20))
+
+    def test_conversation_without_a_word_is_not_resumed(self):
+        self.session(self.default, ID_A, transcript=False)
+        self.assertEqual(MODULE.ai_resume_command(10), [])
+
+    def test_claude_and_codex_run_as_tools_are_not_the_pane(self):
+        self.session(self.default, ID_A)
+        self.session(self.default, ID_B, pid=22)
+        # claude (20) runs a shell (21) that runs claude (22) and codex (23).
+        self.tree = [
+            (10, 1, ["-zsh"]), (20, 2, ["claude"]), (21, 3, ["/bin/zsh", "-c", "..."]),
+            (22, 4, ["claude", "--resume", ID_B]), (23, 5, ["codex", "resume", ID_B]),
+        ]
+        self.parents.update({21: 20, 22: 21, 23: 21})
+        self.assertEqual(MODULE.ai_resume_command(10)[-1], ID_A)
+        # The pane's own process may be the program itself.
+        self.assertEqual(MODULE.ai_resume_command(20)[-1], ID_A)
+
+    def test_two_programs_side_by_side_are_unresolved(self):
+        self.tree = [(20, 2, ["claude", "--resume", ID_A]), (30, 3, ["codex", "resume", ID_B])]
+        self.parents[30] = 10
+        self.assertEqual(MODULE.ai_resume_command(10), [])
+
+    def test_what_cannot_be_typed_back_is_not_resumed(self):
+        self.session(self.default, ID_A)
+        for argv in (["--append-system-prompt", "two\nlines"], ["--name", "x" * 5000]):
+            self.tree = [(20, 2, ["claude", *argv])]
+            with self.subTest(argv[0]), \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(MODULE.ai_resume_command(10), [])
+                self.assertIn("cannot be typed back", stderr.getvalue())
+        self.tree = [(20, 2, ["claude", "--new-option", "word"])]
+        self.assertEqual(MODULE.ai_resume_command(10), [])
+
+    def test_profile_with_a_space_is_not_resumed(self):
+        spaced = self.home / "my claude"
+        (spaced / "sessions").mkdir(parents=True)
+        (spaced / "projects/-srv-x").mkdir(parents=True)
+        self.environment["CLAUDE_CONFIG_DIR"] = str(spaced)
+        self.session(spaced, ID_A)
+        self.assertEqual(MODULE.ai_resume_command(10), [])
+
+
+def restored_by_the_config(command):
+    """Whether resurrect.conf's @resurrect-processes restores ``command``, by
+    tmux-resurrect's own rule (process_restore_helpers.sh)."""
+    conf = (REPO_ROOT / "tmux/resurrect.conf").read_text(encoding="utf-8")
+    (patterns,) = re.findall(r"^set -g @resurrect-processes '(.*)'$", conf, re.M)
+    script = (
+        'eval set -- "$1"; command=$2 || exit 2; shift 0\n'
+        'for match in "$@"; do\n'
+        '  if [[ "$command" =~ (^${match} ) ]] || [[ "$command" =~ (^${match}$) ]]; then\n'
+        '    exit 0; fi\n'
+        'done; exit 1\n'
+    )
+    script = script.replace('eval set -- "$1"; command=$2 || exit 2; shift 0',
+                            'command=$2; eval set -- "$1"')
+    return subprocess.run(["bash", "-c", script, "bash", patterns, command],
+                          timeout=30).returncode == 0
+
+
+class RestorePatternTests(unittest.TestCase):
+    def test_config_restores_exactly_the_hook_s_commands(self):
+        for command in (
+            f"codex resume {ID_A}", f"/opt/ai/bin/claude --resume {ID_A}",
+            f"/opt/ai/bin/claude --disallowedTools 'Bash(git push:*)' --resume {ID_A}",
+            f"/usr/bin/env CLAUDE_CONFIG_DIR=/srv/.claude-work /opt/ai/bin/claude --resume {ID_A}",
+        ):
+            with self.subTest(command):
+                self.assertTrue(restored_by_the_config(command))
+        for command in (
+            "claude", "ssh host", f"/usr/bin/env PATH=/tmp /opt/ai/bin/claude --resume {ID_A}",
+            "/opt/ai/bin/claude-other --resume x", "/usr/bin/env python3 x.py",
+        ):
+            with self.subTest(command):
+                self.assertFalse(restored_by_the_config(command))
 
 
 LINUX_ONLY = unittest.skipUnless(sys.platform.startswith("linux"),
@@ -454,6 +717,105 @@ class TeardownTests(unittest.TestCase):
         self.assertEqual(self.marker.read_text(), self.state.name + "\n")
 
 
+class CarryOverTests(unittest.TestCase):
+    """A restored conversation stays in the snapshot until it has run once."""
+
+    RESUME_A = f":/opt/ai/bin/claude --model x --resume {ID_A}"
+    RESUME_B = f":codex resume {ID_B}"
+
+    @staticmethod
+    def row(pane, command, full):
+        return "\t".join(("pane", "work", "2", "1", ":-", pane, "title", ":/tmp", "1",
+                          command, full)) + "\n"
+
+    def setUp(self):
+        self.previous = (self.row("5", "claude", self.RESUME_A)
+                         + self.row("6", "codex", self.RESUME_B)
+                         + "window\twork\t2\t:name\n").encode()
+
+    def test_not_up_yet_keeps_the_restored_command(self):
+        rows = [self.row("5", "zsh", ":"), self.row("6", "codex", self.RESUME_B),
+                "window\twork\t2\t:name\n"]
+        result, waiting = MODULE.carry_over(rows, self.previous, {ID_A, ID_B})
+        # The codex one runs: it is not waited for any longer.
+        self.assertEqual(waiting, {ID_A})
+        self.assertEqual(result, [self.row("5", "zsh", self.RESUME_A), rows[1], rows[2]])
+        # The next save starts from what this one wrote.
+        result, waiting = MODULE.carry_over(rows, "".join(result).encode(), waiting)
+        self.assertEqual((result[0], waiting), (self.row("5", "zsh", self.RESUME_A), {ID_A}))
+
+    def test_one_that_ran_and_ended_is_dropped(self):
+        rows = [self.row("5", "zsh", ":"), self.row("6", "zsh", ":")]
+        self.assertEqual(MODULE.carry_over(rows, self.previous, set()), (rows, set()))
+
+    def test_pane_used_for_something_else_or_gone(self):
+        rows = [self.row("5", "vim", ":vim notes")]  # pane 6 was closed
+        self.assertEqual(MODULE.carry_over(rows, self.previous, {ID_A, ID_B}), (rows, set()))
+        self.assertEqual(MODULE.carry_over(rows, None, {ID_A}), (rows, set()))
+
+    def test_conversation_that_came_up_in_another_pane(self):
+        rows = [self.row("5", "zsh", ":"), self.row("9", "claude", self.RESUME_A)]
+        self.assertEqual(MODULE.carry_over(rows, self.previous, {ID_A}), (rows, set()))
+
+    def tmux(self, pending):
+        """The hook's tmux calls on a fake server; returns what it set."""
+        written = []
+
+        def run(argv, **kwargs):
+            if argv[:2] == ["tmux", "show-option"]:
+                return MODULE.subprocess.CompletedProcess(argv, 0, pending + "\n", "")
+            if argv[:2] == ["tmux", "set-option"]:
+                written.append(argv[2:])
+                return MODULE.subprocess.CompletedProcess(argv, 0, "", "")
+            raise AssertionError(argv)
+
+        patcher = mock.patch.object(MODULE.subprocess, "run", side_effect=run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return written
+
+    def save(self, pending, identity=None):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        previous = Path(directory.name) / "previous.txt"
+        previous.write_bytes(pane_line("claude", self.RESUME_A).encode())
+        state = Path(directory.name) / "new.txt"
+        state.write_text(pane_line("zsh", ":"))
+        written = self.tmux(pending)
+        with mock.patch.dict(os.environ, {"TMUX_RESURRECT_PREVIOUS": str(previous),
+                                          "TMUX_RESURRECT_HOOK_OK": str(state) + ".ok"}), \
+                mock.patch.object(MODULE, "live_pane_table", return_value=live_table()), \
+                mock.patch.object(MODULE, "ai_resume_command", return_value=identity), \
+                mock.patch.object(MODULE, "child_commands", return_value=[]):
+            for name in ("TMUX_RESURRECT_KEEP_AI", "TMUX_RESURRECT_TEARDOWN_QUERY"):
+                os.environ.pop(name, None)
+            MODULE.run(state)
+        return state.read_text(), written
+
+    def test_save_right_after_a_restore(self):
+        saved, written = self.save(ID_A)
+        self.assertEqual(saved, pane_line("zsh", self.RESUME_A))
+        self.assertEqual(written, [])  # still the same one: nothing to change
+
+    def test_save_that_sees_it_running(self):
+        saved, written = self.save(
+            ID_A, ["/opt/ai/bin/claude", "--model", "x", "--resume", ID_A])
+        self.assertEqual(saved, pane_line("zsh", self.RESUME_A))
+        self.assertEqual(written, [["-gq", "@tmux-ai-pending", ""]])
+
+    def test_ordinary_save_asks_once_and_writes_nothing(self):
+        saved, written = self.save("")
+        self.assertEqual((saved, written), (pane_line("zsh", ":"), []))
+
+    def test_restored_mode_names_the_conversations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory) / "last"
+            snapshot.write_bytes(self.previous)
+            written = self.tmux("")
+            self.assertEqual(MODULE.main(["hook", "--restored", str(snapshot)]), 0)
+        self.assertEqual(written, [["-gq", "@tmux-ai-pending", f"{ID_A} {ID_B}"]])
+
+
 class ShiftedRowTests(unittest.TestCase):
     """save.sh shifts the row of a pane without a title; the hook rebuilds it."""
 
@@ -536,13 +898,15 @@ class FakeDarwinProc:
     user's); ``files`` maps pid -> names of its open files, or (name,
     nlink) for an unlinked one (a pid missing there is one whose
     descriptors cannot be read); ``exec_paths`` maps pid -> the path it was
-    started with.
+    started with; ``environments`` maps pid -> its environment (empty where
+    macOS withholds it).
     """
 
-    def __init__(self, processes, files=None, exec_paths=None):
+    def __init__(self, processes, files=None, exec_paths=None, environments=None):
         self.processes = processes
         self.files = files or {}
         self.exec_paths = exec_paths or {}
+        self.environments = environments or {}
 
     def available(self):
         return True
@@ -587,6 +951,9 @@ class FakeDarwinProc:
 
     def exec_path(self, pid):
         return self.exec_paths.get(pid)
+
+    def environ(self, pid):
+        return self.environments.get(pid, {})
 
 
 def pane_row(index, command, full):

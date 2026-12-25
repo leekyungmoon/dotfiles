@@ -125,7 +125,8 @@ elif argv[:2] == ["list-sessions", "-F"]:
     out = "\\n".join(render(argv[2], dict(values, window_panes=session["windows"][0]))
                      for session, values in sessions())
 elif argv[:2] == ["display-message", "-p"]:
-    out = render(argv[2], {{"socket_path": state["socket_path"], "pid": state["pid"]}})
+    out = render(argv[2], {{"socket_path": state["socket_path"], "pid": state["pid"],
+                           "start_time": state["start_time"]}})
 with open(path + ".new", "w") as f:
     json.dump(state, f)
 os.replace(path + ".new", path)
@@ -142,9 +143,10 @@ FAKE_SERVER_PID = 4242
 UNTOUCHED = ({"name": BOOTSTRAP, "attached": 0, "windows": [1]},)
 CONTINUUM_SKIPPED = "tmux-continuum skipped the restore"
 BY_SCRIPT = " (continuum skipped; restored by tmux-launchd-start)"
-IN_USE_TEXT = ("The login session is already in use (a client is attached, or there "
-               "are other sessions, windows or panes), so it was not restored "
-               "automatically.")
+SHARED_TEXT = ("This server already has a session the snapshot has too (%s), so it was "
+               "not restored automatically.")
+LEFT_UNTOUCHED = "already running; left untouched"
+FOUND_RUNNING = "found the tmux a terminal had just started"
 
 # tmux-resurrect's restore.sh as tmux-launchd-start runs it when continuum
 # skipped the restore: records how it was started (argv, cwd, environment,
@@ -383,13 +385,30 @@ def tearDownModule() -> None:
         tmp.cleanup()
 
 
+def remove_tree(path: Path) -> None:
+    """Remove a test's directory. The last jobs of a server that was just
+    killed (its status bar, a zsh saving its state) may still write there for
+    a moment."""
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            if not path.exists():
+                return
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+        time.sleep(0.2)
+
+
 class ScriptRun(unittest.TestCase):
     """A scratch tree, environments built from scratch, script runs."""
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="tmux-launchd-test-")
-        self.root = Path(os.path.realpath(self._tmp.name))
-        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="tmux-launchd-test-")))
+        self.addCleanup(remove_tree, self.root)
         self.home = self.root / "home"
         self.bin = self.root / "bin"
         for directory in (self.home, self.bin):
@@ -488,13 +507,17 @@ class LaunchdStartWithFakeTmux(ScriptRun):
 
     def set_state(self, server=False, snapshot=True, new_session_status=0,
                   sequence=("", "restoring", "on"), die_on_poll=False, options=None,
-                  layout=UNTOUCHED, restore="ok"):
+                  layout=UNTOUCHED, restore="ok", age=0):
         """The fake server's state; `options` overrides (None: unset) what
         the config would have set; `layout` is its sessions (see FAKE_TMUX);
         `restore` is the mode of the fake restore.sh at the configured path
-        (None: no such file, "not-executable": mode 0644)."""
+        (None: no such file, "not-executable": mode 0644); `age` is how many
+        seconds ago the server started. The snapshot holds the sessions
+        "saved", "two words" and the login session."""
         if snapshot:
-            (self.snapshots / "tmux_resurrect_x.txt").write_text("pane\n")
+            (self.snapshots / "tmux_resurrect_x.txt").write_text("".join(
+                f"pane\t{name}\t1\t1\t:*\t1\ttitle\t:/tmp\t1\tzsh\t:\n"
+                for name in ("saved", "two words", BOOTSTRAP)))
             (self.snapshots / "last").unlink(missing_ok=True)
             (self.snapshots / "last").symlink_to("tmux_resurrect_x.txt")
         self.restore_log.unlink(missing_ok=True)
@@ -516,7 +539,7 @@ class LaunchdStartWithFakeTmux(ScriptRun):
             "options": {name: value for name, value in values.items()
                         if value is not None},
             "layout": list(layout), "socket_path": FAKE_SOCKET, "pid": FAKE_SERVER_PID,
-            "calls": [],
+            "start_time": int(time.time()) - age, "calls": [],
         }))
 
     def state(self):
@@ -557,14 +580,45 @@ class LaunchdStartWithFakeTmux(ScriptRun):
                 subprocess.run([*shell, "-n", str(START)], check=True, timeout=30)
 
     def test_running_server_is_left_untouched(self):
+        cases = (
+            ("in use for longer than a login takes", {"age": 301, "sequence": ("",)}),
+            ("restored by its own start", {"age": 5, "sequence": ("on",)}),
+            ("restoring", {"age": 5, "sequence": ("restoring",)}),
+        )
+        for case, state in cases:
+            for name, shell in posix_shells():
+                with self.subTest(case, shell=name):
+                    self.set_state(server=True, **state)
+                    result = self.start(shell)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(LEFT_UNTOUCHED, result.stderr)
+                    # Only looked at.
+                    self.assertEqual({call[0] for call in self.calls()}
+                                     - {"has-session", "display-message", "show-option"},
+                                     set())
+                    self.assertEqual(self.restore_calls(), [])
+                    self.assertEqual(self.state()["options"].get(RESTORE_STATUS), None)
+
+    def test_server_a_terminal_started_at_login_is_restored_into(self):
+        # The terminal's tmux won the race and continuum skipped its restore.
+        layout = [{"name": "main", "attached": 1, "windows": [1]}]
         for name, shell in posix_shells():
             with self.subTest(name):
-                self.set_state(server=True, snapshot=False)
+                self.set_state(server=True, age=20, sequence=("",), layout=layout)
                 result = self.start(shell)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("already running; left untouched", result.stderr)
-                self.assertEqual(self.calls(), [["has-session"]])
-                self.assertEqual(self.state()["options"].get(RESTORE_STATUS), None)
+                self.assertEqual(len(self.restore_calls()), 1)
+                self.assertFalse([call for call in self.calls() if call[0] == "new-session"])
+                self.assertIn(FOUND_RUNNING + " and restored the last snapshot" + BY_SCRIPT,
+                              result.stderr)
+                self.assertNotIn("started tmux and", result.stderr)
+
+    def test_new_server_of_a_terminal_without_a_snapshot(self):
+        self.set_state(server=True, age=5, sequence=("",), snapshot=False)
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.state()["options"][RESTORE_STATUS], "no snapshot")
+        self.assertEqual(self.restore_calls(), [])
 
     def test_bootstrap_runs_absolute_tmux_in_home_with_a_clean_environment(self):
         for name, shell in posix_shells():
@@ -719,10 +773,10 @@ class LaunchdStartWithFakeTmux(ScriptRun):
                 for hook in hooks:
                     self.assertEqual(hook["argv0"], str(self.fake))
                     self.assertEqual(hook["env"]["TMUX"], call["env"]["TMUX"])
-                # Started only after the login session was found untouched.
+                # Started only after no session was found on both sides.
                 calls = self.calls()
                 (checked,) = [index for index, argv in enumerate(calls)
-                              if argv[:2] == ["list-panes", "-a"]]
+                              if argv[:1] == ["list-sessions"]]
                 self.assertLess(checked, calls.index(hooks[0]["argv"]))
                 self.assertGreaterEqual(result.elapsed, 2)
                 self.assertLess(result.elapsed, 20)
@@ -753,7 +807,9 @@ class LaunchdStartWithFakeTmux(ScriptRun):
                     self.assertEqual(len(self.restore_calls()), 1)
                     self.assertLess(result.elapsed, 15)
 
-    def test_login_session_in_use_is_not_restored_into(self):
+    def test_server_in_use_is_restored_into(self):
+        # A terminal attached at login, or something was opened meanwhile: a
+        # restore only adds what is missing, so nobody loses anything.
         cases = (
             ("client attached", [{"name": BOOTSTRAP, "attached": 1, "windows": [1]}]),
             ("another session", [UNTOUCHED[0],
@@ -767,11 +823,30 @@ class LaunchdStartWithFakeTmux(ScriptRun):
                 with self.subTest(name, shell=shell_name):
                     self.set_state(sequence=("",), layout=layout)
                     result = self.start(shell)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(len(self.restore_calls()), 1)
+                    self.assertIn(CONTINUUM_SKIPPED, result.stderr)
+
+    def test_session_of_the_snapshot_in_use_is_not_restored_into(self):
+        # Restoring would add windows to a session someone has opened.
+        cases = (
+            ("one", [UNTOUCHED[0], {"name": "saved", "attached": 0, "windows": [1]}],
+             "saved"),
+            ("two", [{"name": "two words", "attached": 1, "windows": [1]},
+                     {"name": "work", "attached": 0, "windows": [1]},
+                     {"name": "saved", "attached": 0, "windows": [1]}],
+             "two words, saved"),
+        )
+        for name, layout, shared in cases:
+            for shell_name, shell in posix_shells():
+                with self.subTest(name, shell=shell_name):
+                    self.set_state(sequence=("",), layout=layout)
+                    result = self.start(shell)
                     self.assertEqual(result.returncode, 3, result.stderr)
                     self.assertEqual(self.restore_calls(), [])
                     self.assertEqual(self.state()["options"][RESTORE_STATUS],
                                      "not restored: continuum did not start it within 1s")
-                    self.assertIn(IN_USE_TEXT, result.stderr)
+                    self.assertIn(SHARED_TEXT % shared, result.stderr)
                     self.assertNotIn(CONTINUUM_SKIPPED, result.stderr)
                     for step in RECOVERY:
                         self.assertIn(step, result.stderr)
@@ -816,7 +891,7 @@ class LaunchdStartWithFakeTmux(ScriptRun):
                     self.assertEqual(self.restore_calls(), [])
                     self.assertNotIn(CONTINUUM_SKIPPED, result.stderr)
                     self.assertFalse([call for call in self.calls()
-                                      if call[0] in ("list-panes", "display-message")])
+                                      if call[0] in ("list-sessions", "display-message")])
                     status = self.state()["options"][RESTORE_STATUS]
                     self.assertNotIn("continuum skipped", status)
                     self.assertEqual(result.returncode, 3 if name == "still restoring" else 0,
@@ -1454,39 +1529,79 @@ class LaunchdStartEndToEnd(PrivateServer):
             env=self.base_env(), capture_output=True, timeout=30,
         ).returncode == 0
 
-    def test_skipped_restore_into_a_session_in_use_exits_3_with_recovery_steps(self):
-        self.assertEqual(self.login().returncode, 0, self.logged())
-        self.save_workspace()
-        last = os.readlink(self.snapshots / "last")
-        self.logout()
+    def start_while(self, act, start_wait="5"):
+        """Log in while continuum skips the restore; `act` runs as soon as the
+        login session exists, while the script still waits for continuum."""
         (self.home / "ps-extra").write_text(self.OTHER_TMUX)
-        # A window opened in the login session while the script waits for
-        # continuum: the session is in use, so it is not restored into.
         self.socket.parent.mkdir(mode=0o700, exist_ok=True)
         with open(self.log, "a") as log:
             proc = subprocess.Popen(
-                [str(START)], env=self.agent_env(TMUX_LAUNCHD_START_WAIT="5"),
+                [str(START)], env=self.agent_env(TMUX_LAUNCHD_START_WAIT=start_wait),
                 cwd=self.root, stdout=log, stderr=subprocess.STDOUT)
         try:
             self.wait_until(self.login_session_exists, "the login session")
-            self.tmux("new-window", "-d", "-t", f"={BOOTSTRAP}:")
+            act()
             returncode = proc.wait(timeout=300)
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
         self.wait_for_restore_jobs()
+        return returncode
+
+    def test_skipped_restore_into_a_login_session_in_use(self):
+        # Someone opened a window in the login session meanwhile: it stays,
+        # and the snapshot's session comes back next to it.
+        self.assertEqual(self.login().returncode, 0, self.logged())
+        self.save_workspace()
+        self.logout()
+        returncode = self.start_while(
+            lambda: self.tmux("new-window", "-d", "-t", f"={BOOTSTRAP}:", "-n", "mine"))
+        self.assertEqual(returncode, 0, self.logged())
+        self.assertIn(CONTINUUM_SKIPPED, self.logged())
+        self.assertEqual(self.option(RESTORE_STATE), "on")
+        self.assertEqual(self.sessions(), [BOOTSTRAP, "work"])
+        windows = self.windows()
+        self.assertIn("work|1|edit", windows)
+        self.assertIn("work|2|logs", windows)
+        self.assertTrue(any(window.endswith("|mine") for window in windows), windows)
+
+    def test_server_a_terminal_started_first_is_restored_into(self):
+        self.assertEqual(self.login().returncode, 0, self.logged())
+        self.save_workspace()
+        self.logout()
+        # `tmux new -s main` in a terminal that was faster than the agent, with
+        # continuum skipping its restore.
+        (self.home / "ps-extra").write_text(self.OTHER_TMUX)
+        self.socket.parent.mkdir(mode=0o700, exist_ok=True)
+        self.tmux("new-session", "-d", "-s", "main", env=self.agent_env())
+        pid = self.tmux("display-message", "-p", "#{pid}")
+        result = self.login(TMUX_LAUNCHD_START_WAIT="3")
+        self.assertEqual(result.returncode, 0, self.logged())
+        self.assertIn(FOUND_RUNNING + " and restored the last snapshot", self.logged())
+        self.assertEqual(self.tmux("display-message", "-p", "#{pid}"), pid)
+        self.assertEqual(self.sessions(), [BOOTSTRAP, "main", "work"])
+
+    def test_skipped_restore_with_a_shared_session_exits_3_with_recovery_steps(self):
+        self.assertEqual(self.login().returncode, 0, self.logged())
+        self.save_workspace()
+        last = os.readlink(self.snapshots / "last")
+        self.logout()
+        # A session named like one of the snapshot, opened while the script
+        # waits for continuum.
+        returncode = self.start_while(
+            lambda: self.tmux("new-session", "-d", "-s", "work"))
         self.assertEqual(returncode, 3, self.logged())
-        self.assertIn(IN_USE_TEXT, self.logged())
+        self.assertIn(SHARED_TEXT % "work", self.logged())
         self.assertNotIn(CONTINUUM_SKIPPED, self.logged())
         for step in RECOVERY:
             self.assertIn(step, self.logged())
         self.assertEqual(self.option(RESTORE_STATUS),
                          "not restored: continuum did not start it within 5s")
         self.assertEqual(self.option(RESTORE_STATE), "")
-        self.assertEqual(self.sessions(), [BOOTSTRAP])
+        self.assertEqual(self.sessions(), [BOOTSTRAP, "work"])
         self.assertEqual([window.split("|")[0] for window in self.windows()],
-                         [BOOTSTRAP, BOOTSTRAP])
+                         [BOOTSTRAP, "work"])
         self.assertEqual(os.readlink(self.snapshots / "last"), last)
 
     def test_halt_file_starts_tmux_without_restoring(self):

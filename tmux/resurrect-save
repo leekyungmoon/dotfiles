@@ -76,7 +76,40 @@ pre_restore() {
     tmux rename-session -t "=$BOOTSTRAP" "$BOOTSTRAP_RESTORING"
 }
 
+# The snapshot directory, in $state_dir: tmux.conf always sets
+# @resurrect-dir. Without it, use XDG data. Unlike upstream's helpers.sh,
+# never fall back to ~/.tmux/resurrect: ~/.tmux links into the dotfiles
+# checkout, and snapshots hold terminal scrollback that must never land in
+# the repository.
+find_state_dir() {
+    local data_home
+    state_dir=$(tmux show-option -gqv @resurrect-dir)
+    if [[ -z $state_dir ]]; then
+        data_home=${XDG_DATA_HOME:-}
+        [[ $data_home == /* ]] || data_home=$HOME/.local/share
+        state_dir=$data_home/tmux/resurrect
+    fi
+    state_dir=${state_dir//'$HOME'/"$HOME"}
+    if [[ $state_dir == *'$HOSTNAME'* ]]; then
+        state_dir=${state_dir//'$HOSTNAME'/"$(hostname)"}
+    fi
+    state_dir=${state_dir//'~'/"$HOME"}
+}
+
+# The restore has typed the resume commands of the snapshot's Codex/Claude
+# conversations; until a save has seen one running, saves keep its command
+# (resurrect-ai-session.py, carry_over).
+await_conversations() {
+    local hook
+    hook=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/resurrect-ai-session.py
+    find_state_dir
+    if [[ -x $hook && -f $state_dir/last ]]; then
+        "$hook" --restored "$state_dir/last" || true
+    fi
+}
+
 post_restore() {
+    await_conversations
     if tmux has-session -t "=$BOOTSTRAP_RESTORING" 2>/dev/null; then
         if tmux list-sessions -F '#{session_name}' | grep -qvx -- "$BOOTSTRAP_RESTORING"; then
             tmux kill-session -t "=$BOOTSTRAP_RESTORING"
@@ -254,21 +287,7 @@ if [[ ! -x $save_script ]]; then
     exit 1
 fi
 
-# Snapshot directory: tmux.conf always sets @resurrect-dir. Without it, use XDG
-# data. Unlike upstream's helpers.sh, never fall back to ~/.tmux/resurrect:
-# ~/.tmux links into the dotfiles checkout, and snapshots hold terminal
-# scrollback that must never land in the repository.
-state_dir=$(tmux show-option -gqv @resurrect-dir)
-if [[ -z $state_dir ]]; then
-    data_home=${XDG_DATA_HOME:-}
-    [[ $data_home == /* ]] || data_home=$HOME/.local/share
-    state_dir=$data_home/tmux/resurrect
-fi
-state_dir=${state_dir//'$HOME'/"$HOME"}
-if [[ $state_dir == *'$HOSTNAME'* ]]; then
-    state_dir=${state_dir//'$HOSTNAME'/"$(hostname)"}
-fi
-state_dir=${state_dir//'~'/"$HOME"}
+find_state_dir
 # (Spelled out: bash 3.2, macOS's /bin/bash, does not stop at a failing [[ ]]
 # under set -e, and a relative directory would put snapshots in the cwd.)
 [[ $state_dir == /* ]] || {

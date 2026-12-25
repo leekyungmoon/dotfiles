@@ -75,6 +75,10 @@ class CommandTests(unittest.TestCase):
             claude(A): ("claude", A),
             f"{CLAUDE} --model 'opus[1m]' --effort max --name task-1 --resume {A.upper()}":
                 ("claude", A),
+            f"{CLAUDE} --name 'a b' --disallowedTools 'Bash(git push:*)' 'Read(~/.ssh/**)' "
+            f"--resume {A}": ("claude", A),
+            f"/usr/bin/env CLAUDE_CONFIG_DIR=/srv/claude-work {CLAUDE} --resume {A}":
+                ("claude", A),
         }
         for command, expected in accepted.items():
             with self.subTest(command=command):
@@ -83,7 +87,12 @@ class CommandTests(unittest.TestCase):
             f"claude --resume {A}",                       # not an absolute launcher
             f"{CLAUDE} --resume {A}; touch PWNED",
             f"{CLAUDE} --dangerously-skip-permissions --resume {A}",
-            f"{CLAUDE} --model 'a b' --resume {A}",
+            f"{CLAUDE} --name $HOME --resume {A}",         # raw text a shell would expand
+            f"{CLAUDE} --disallowedTools Bash(git push:*) --resume {A}",
+            f"{CLAUDE} fix it --resume {A}",               # a prompt
+            f"/usr/bin/env CLAUDE_CONFIG_DIR=work {CLAUDE} --resume {A}",
+            f"/usr/bin/env PATH=/tmp {CLAUDE} --resume {A}",
+            f"/usr/bin/env CLAUDE_CONFIG_DIR=/srv/claude-work",
             f"{CLAUDE} --resume not-an-id",
             f"/opt/ai/bin/other --resume {A}",
             f"codex resume {A} --yolo",
