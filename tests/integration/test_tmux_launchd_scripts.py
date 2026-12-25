@@ -581,6 +581,7 @@ class LaunchdStartWithFakeTmux(ScriptRun):
 
     def test_running_server_is_left_untouched(self):
         cases = (
+            ("nothing to restore", {"age": 5, "sequence": ("",), "snapshot": False}),
             ("in use for longer than a login takes", {"age": 301, "sequence": ("",)}),
             ("restored by its own start", {"age": 5, "sequence": ("on",)}),
             ("restoring", {"age": 5, "sequence": ("restoring",)}),
@@ -605,7 +606,7 @@ class LaunchdStartWithFakeTmux(ScriptRun):
         for name, shell in posix_shells():
             with self.subTest(name):
                 self.set_state(server=True, age=20, sequence=("",), layout=layout)
-                result = self.start(shell)
+                result = self.start(shell, TMUX_LAUNCHD_FINISH_WAIT="60")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(len(self.restore_calls()), 1)
                 self.assertFalse([call for call in self.calls() if call[0] == "new-session"])
@@ -613,12 +614,6 @@ class LaunchdStartWithFakeTmux(ScriptRun):
                               result.stderr)
                 self.assertNotIn("started tmux and", result.stderr)
 
-    def test_new_server_of_a_terminal_without_a_snapshot(self):
-        self.set_state(server=True, age=5, sequence=("",), snapshot=False)
-        result = self.start()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.state()["options"][RESTORE_STATUS], "no snapshot")
-        self.assertEqual(self.restore_calls(), [])
 
     def test_bootstrap_runs_absolute_tmux_in_home_with_a_clean_environment(self):
         for name, shell in posix_shells():
@@ -822,7 +817,7 @@ class LaunchdStartWithFakeTmux(ScriptRun):
             for shell_name, shell in posix_shells():
                 with self.subTest(name, shell=shell_name):
                     self.set_state(sequence=("",), layout=layout)
-                    result = self.start(shell)
+                    result = self.start(shell, TMUX_LAUNCHD_FINISH_WAIT="60")
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(len(self.restore_calls()), 1)
                     self.assertIn(CONTINUUM_SKIPPED, result.stderr)

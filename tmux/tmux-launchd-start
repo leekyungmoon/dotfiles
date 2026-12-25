@@ -155,9 +155,29 @@ option() {
   "$tmux_bin" show-option -gqv "$1" 2>/dev/null
 }
 
-# True for a server that a terminal started during this login and that has
-# not restored anything: a young one whose restore hooks never ran.
+# The snapshot continuum restores: "last" in @resurrect-dir (set by the
+# config), as tmux/resurrect-save finds it.
+snapshot_dir() {
+  dir=$(option @resurrect-dir)
+  case $dir in
+    \~/*) dir=$HOME/${dir#\~/} ;;
+    \$HOME/*) dir=$HOME/${dir#\$HOME/} ;;
+    '')
+      dir=${XDG_DATA_HOME:-}
+      case $dir in
+        /*) ;;
+        *) dir=$HOME/.local/share ;;
+      esac
+      dir=$dir/tmux/resurrect
+      ;;
+  esac
+}
+
+# True for a server that a terminal started during this login and that still
+# lacks the snapshot there is: a young one whose restore hooks never ran.
 began_at_login() {
+  snapshot_dir
+  [ -f "$dir/last" ] || return 1
   began=$("$tmux_bin" display-message -p '#{start_time}' 2>/dev/null) || return 1
   case $began in
     '' | *[!0-9]*) return 1 ;;
@@ -188,21 +208,7 @@ report() {
   say "$2"
 }
 
-# The snapshot continuum restores: "last" in @resurrect-dir (set by the
-# config), as tmux/resurrect-save finds it.
-dir=$(option @resurrect-dir)
-case $dir in
-  \~/*) dir=$HOME/${dir#\~/} ;;
-  \$HOME/*) dir=$HOME/${dir#\$HOME/} ;;
-  '')
-    dir=${XDG_DATA_HOME:-}
-    case $dir in
-      /*) ;;
-      *) dir=$HOME/.local/share ;;
-    esac
-    dir=$dir/tmux/resurrect
-    ;;
-esac
+snapshot_dir
 if [ ! -f "$dir/last" ]; then
   report "no snapshot" "$did; there is no snapshot to restore yet ($dir/last)"
   exit 0

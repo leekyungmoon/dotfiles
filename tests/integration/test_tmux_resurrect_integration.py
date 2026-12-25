@@ -35,6 +35,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from installer import darwin_proc  # noqa: E402
+
+DARWIN = sys.platform == "darwin"
 TMUX_DIR = REPO_ROOT / "tmux"
 PLUGINS = ("tpm", "tmux-resurrect", "tmux-continuum")
 ID_A = "11111111-2222-4333-8444-555555555555"
@@ -47,8 +50,9 @@ SKIPPED = 75
 FAKE_AI = """#!/bin/bash
 printf '%s\\n' "$(basename "$0") $*" >> "$HOME/ai-trace"
 printf '%s ai %s\\n' "$(date +%s.%N)" "$(basename "$0") $*" >> "$HOME/timeline"
-exec -a "$0" python3 -c 'import time; time.sleep(600)' "$@"
+exec -a "$0" bash -c 'while :; do sleep 1; done' "$@"
 """
+# (Not python: macOS's re-executes itself as Python.app, under that name.)
 # What the user manager would be asked to do (bin/tmux-pane-scope); nothing
 # is moved.
 FAKE_BUSCTL = """#!/bin/sh
@@ -76,7 +80,8 @@ case "$*" in
         state=running
         if [ -s "$states" ]; then
             state=$(head -n 1 "$states")
-            [ "$(wc -l < "$states")" -le 1 ] || sed -i 1d "$states"
+            [ "$(wc -l < "$states")" -le 1 ] ||
+                { tail -n +2 "$states" > "$states.new"; mv "$states.new" "$states"; }
         fi
         echo "$state"
         [ "$state" = running ] ;;
@@ -274,7 +279,11 @@ class PinnedPlugins(unittest.TestCase):
         """(pid, kind, argv) of the fake Codex/Claude processes below a pane."""
         root = int(self.tmux("display-message", "-p", "-t", target, "#{pane_pid}"))
         parents, argvs = {}, {}
-        for entry in os.listdir("/proc"):
+        for pid in darwin_proc.all_pids() if DARWIN else ():
+            info, argv = darwin_proc.bsd_info(pid), darwin_proc.argv(pid)
+            if info is not None and argv:
+                parents[pid], argvs[pid] = info.ppid, argv
+        for entry in () if DARWIN else os.listdir("/proc"):
             if not entry.isdigit():
                 continue
             try:
@@ -1288,7 +1297,7 @@ class LoginRestoreEndToEnd(PinnedPlugins):
         conf.write_text(f"run-shell -t {pane} {match.group(1)}")
         self.tmux("source-file", conf)
         self.wait_until(lambda: (self.home / "fzf-cwd").exists(), "the picker")
-        self.assertEqual((self.home / "fzf-cwd").read_text().strip(), str(evil))
+        self.assertEqual((self.home / "fzf-cwd").read_text().strip(), os.path.realpath(evil))
         self.assertFalse((self.root / "PWNED").exists())
         self.assertFalse((self.home / "PWNED").exists())
 
