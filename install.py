@@ -838,7 +838,7 @@ def _apply_entries(ctx: Context, desired: list, *, resolved: list, skipped: list
                        + " (use -f to overwrite)")
     if skipped:
         details["skipped_ids"] = skipped
-        why = ("Linux only" if on_macos(ctx) else "no systemd user manager")
+        why = _no_systemd_reason(ctx)
         reasons.append(f"systemd-user entries skipped: {why}")
         for entry in resolved:
             if entry.id in skipped:
@@ -1155,8 +1155,13 @@ def run_pipeline(ctx: Context, command: str, opts: Options) -> int:
 
 # --- dry run ------------------------------------------------------------------
 
+def _no_systemd_reason(ctx: Context) -> str:
+    return "Linux only" if on_macos(ctx) else "no systemd user manager"
+
+
 def dry_run_install(ctx: Context, opts: Options | None = None) -> int:
     from installer import manifest as manifest_mod
+    from installer import transaction
 
     opts = opts or Options(dry_run=True)
     ui.section("Checking platform")
@@ -1176,9 +1181,15 @@ def dry_run_install(ctx: Context, opts: Options | None = None) -> int:
     except manifest_mod.ManifestError as exc:
         results.append(PhaseResult("plan", FAIL, [f"manifest: {exc}"]))
     else:
-        rows = [(entry.dest, entry.id, _planned_action(entry)) for entry in resolved]
         reasons: list[str] = []
         status = PASS
+        # The real run's condition: what it would leave out is not planned.
+        systemd_ok = not on_macos(ctx) and phases.systemd_user_supported(ctx.runner)
+        skipped = set(transaction.skipped_by_condition(resolved, systemd_user=systemd_ok))
+        if skipped:
+            reasons.append(f"systemd-user entries skipped: {_no_systemd_reason(ctx)}")
+        rows = [(entry.dest, entry.id, _planned_action(entry))
+                for entry in resolved if entry.id not in skipped]
         if on_macos(ctx):
             # The LaunchAgent plists the real run adds (only reading here).
             try:

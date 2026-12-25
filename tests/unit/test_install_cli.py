@@ -2828,6 +2828,37 @@ class MacosToolLinkTests(TempHome):
         self.assertEqual(runner.recorded, [])
         self.assertFalse(self.agents.exists())
 
+    def test_dry_run_does_not_plan_what_the_run_skips(self):
+        (self.repo / "tmux.service").write_text("[Unit]\n")
+        manifest = self.repo / "manifests/managed-paths.json"
+        data = json.loads(manifest.read_text())
+        data["entries"].append({
+            "id": "systemd-tmux-service", "dest": "{config}/systemd/user/tmux.service",
+            "kind": "copy", "source": "tmux.service", "mode": "0644",
+            "condition": "systemd-user"})
+        manifest.write_text(json.dumps(data))
+
+        def plan(platform, systemd):
+            with mock.patch.object(phases, "systemd_user_supported", return_value=systemd), \
+                    mock.patch.object(install, "preflight_phase",
+                                      return_value=PhaseResult("preflight", "PASS")), \
+                    redirect_stdout(io.StringIO()) as out:
+                rc = install.dry_run_install(self.ctx(platform=platform), install.Options(
+                    dry_run=True, no_packages=True))
+            self.assertEqual(rc, 0, out.getvalue())
+            return out.getvalue()
+
+        unit = str(self.target.config_home / "systemd/user/tmux.service")
+        for platform, systemd, why in ((TAHOE, True, "Linux only"),
+                                       (NOBLE, False, "no systemd user manager")):
+            with self.subTest(why):
+                out = plan(platform, systemd)
+                self.assertNotIn(unit, out)
+                self.assertIn(f"[plan] PASS: systemd-user entries skipped: {why}", out)
+        out = plan(NOBLE, True)
+        self.assertIn(f"  create {unit}", out)
+        self.assertIn("[plan] PASS\n", out)
+
 
 if __name__ == "__main__":
     unittest.main()
