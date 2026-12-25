@@ -1056,9 +1056,9 @@ PYTHON39_FILES = ("installer/darwin_proc.py", "tmux/resurrect-ai-session.py")
 # The standard-library modules these files use, for interpreters without
 # sys.stdlib_module_names (3.9).
 KNOWN_STDLIB = {
-    "__future__", "collections", "ctypes", "errno", "fcntl", "json", "os",
-    "pathlib", "re", "select", "shlex", "shutil", "stat", "struct",
-    "subprocess", "sys", "tempfile", "typing", "unicodedata",
+    "__future__", "collections", "ctypes", "errno", "fcntl", "json", "os", "pathlib",
+    "re", "select", "shlex", "shutil", "stat", "struct", "subprocess", "sys",
+    "tempfile", "time", "typing", "unicodedata",
 }
 
 
