@@ -186,7 +186,7 @@ class PinnedPlugins(unittest.TestCase):
     SOCKET_NAME = "socket"
 
     def make_tree(self, data: Path) -> None:
-        root = Path(self.tmp.name)
+        root = Path(self.tmp.name).resolve()
         self.root = root
         self.socket = str(root / self.SOCKET_NAME)
         self.data = data
@@ -248,10 +248,17 @@ class PinnedPlugins(unittest.TestCase):
         ).splitlines())
 
     def window_names(self):
-        return sorted(self.tmux(
-            "list-windows", "-a", "-F",
-            "#{session_name}|#{window_index}|#{window_name}",
-        ).splitlines())
+        """Every window's name, once the shells run: until a new pane has
+        started its program, a window that is named after it is "tmux"."""
+        def names():
+            return sorted(self.tmux(
+                "list-windows", "-a", "-F",
+                "#{session_name}|#{window_index}|#{window_name}",
+            ).splitlines())
+
+        self.wait_until(lambda: not any(name.endswith("|tmux") for name in names()),
+                        "the panes' programs")
+        return names()
 
     def wait_until(self, predicate, what, timeout=30.0):
         deadline = time.monotonic() + timeout
@@ -338,7 +345,7 @@ class ResurrectServer(PinnedPlugins):
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="tmux-restore-test-")
-        root = Path(self.tmp.name)
+        root = Path(self.tmp.name).resolve()
         self.home = root / "home"
         self.make_tree(root / "data")
         # Built from scratch: nothing from the live session (TMUX, TMUX_PANE,
@@ -910,7 +917,7 @@ class ResurrectIntegration(ResurrectServer):
 
         # Not enough memory: --apply starts nothing at all.
         for conversation in (ID_A, ID_B):
-            refused(conversation, "skipped (stopped: MemAvailable",
+            refused(conversation, "GB available < ",
                     "--apply", "--min-available-gb", "1000000")
         # Something typed at the prompt but not run.
         self.tmux("send-keys", "-t", "ai:1.1", "-l", "echo half")
@@ -1113,7 +1120,7 @@ class LoginRestoreEndToEnd(PinnedPlugins):
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="tmux-login-test-")
-        root = Path(self.tmp.name)
+        root = Path(self.tmp.name).resolve()
         self.home = root / "home"
         self.make_tree(self.home / ".local/share")
         (self.home / ".tmux.conf").symlink_to(TMUX_DIR / "tmux.conf")
@@ -1297,7 +1304,7 @@ class LoginRestoreEndToEnd(PinnedPlugins):
         conf.write_text(f"run-shell -t {pane} {match.group(1)}")
         self.tmux("source-file", conf)
         self.wait_until(lambda: (self.home / "fzf-cwd").exists(), "the picker")
-        self.assertEqual((self.home / "fzf-cwd").read_text().strip(), os.path.realpath(evil))
+        self.assertEqual((self.home / "fzf-cwd").read_text().strip(), str(evil))
         self.assertFalse((self.root / "PWNED").exists())
         self.assertFalse((self.home / "PWNED").exists())
 
